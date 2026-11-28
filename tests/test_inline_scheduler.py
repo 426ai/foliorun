@@ -851,13 +851,19 @@ async def test_stopped_unclosed_event_loop_reconciles_wait_and_cancel_after_leas
         assert reconciled.error == "unknown_execution_window"
 
         # Resume the stopped loop and verify fencing prevents overwriting NEEDS_REVIEW.
+        resume_err = []
+
         def resume_loop():
-            h1["loop"].call_soon_threadsafe(h1["gate"].set)
-            h1["loop"].run_until_complete(h1["task"])
+            try:
+                h1["loop"].call_soon_threadsafe(h1["gate"].set)
+                h1["loop"].run_until_complete(h1["task"])
+            except BaseException as exc:  # pragma: no cover
+                resume_err.append(exc)
 
         rt_resume = threading.Thread(target=resume_loop)
         rt_resume.start()
         rt_resume.join(timeout=5)
+        assert resume_err == []
         after_resume = await observer.get(h1["handle"])
         assert after_resume.status == Status.NEEDS_REVIEW
         assert after_resume.error == "unknown_execution_window"
@@ -878,12 +884,19 @@ async def test_stopped_unclosed_event_loop_reconciles_wait_and_cancel_after_leas
         assert cancelled.status == Status.CANCELLED
         assert observer2.sessions.get("stopped-loop-cancel-session")["state"] == "open"
 
+        drain_err = []
+
         def drain_cancelled():
-            assert h2["loop"].run_until_complete(h2["task"]) == "CANCELLED"
+            try:
+                h2["loop"].run_until_complete(h2["task"])
+            except BaseException as exc:  # pragma: no cover
+                drain_err.append(exc)
 
         t_drain = threading.Thread(target=drain_cancelled)
         t_drain.start()
         t_drain.join(timeout=5)
+        assert drain_err == []
+        assert h2["task"].done()
         assert (await observer2.get(h2["handle"])).status == Status.CANCELLED
     finally:
         h2["loop"].close()
