@@ -137,6 +137,23 @@ def test_openai_compatible_profile_merges_without_mutating_inputs():
     assert resolved["supports_thinking"] is True
     assert resolved["openai_chat_supports_max_completion_tokens"] is False
 
+    # Base callback may supply openai_chat_thinking_field while override selects "field".
+    field_resolver = openai_compatible_profile(
+        lambda d: {**d, "openai_chat_thinking_field": "reasoning_content"},
+        openai_chat_send_back_thinking_parts="field",
+    )
+    assert callable(field_resolver)
+    merged_field = field_resolver(default_profile)
+    assert merged_field["openai_chat_thinking_field"] == "reasoning_content"
+    assert merged_field["openai_chat_send_back_thinking_parts"] == "field"
+
+    incomplete_resolver = openai_compatible_profile(
+        lambda d: dict(d),
+        openai_chat_send_back_thinking_parts="field",
+    )
+    with pytest.raises(RuntimeFault, match="^invalid_model_binding$"):
+        incomplete_resolver(default_profile)
+
     for invalid_kwargs in (
         {"supports_tools": "yes"},
         {"supports_json_schema_output": 1},

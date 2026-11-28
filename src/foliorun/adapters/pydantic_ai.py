@@ -83,7 +83,6 @@ def openai_compatible_profile(
             cast(ModelProfile, dict(overrides)),
         )
         if callable(base):
-            validate_openai_profile(explicit)
 
             def resolve(default: ModelProfile) -> ModelProfile:
                 resolved_base = base(cast(ModelProfile, dict(default)))

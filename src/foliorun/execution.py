@@ -597,15 +597,21 @@ class InlineScheduler:
         self._tasks: dict[str, asyncio.Task[str]] = {}
         self._states: dict[str, str] = {}
 
-    def _resolved_record(self, handle: Handle):
+    def _resolved_attempt(self, handle: Handle) -> tuple[str, dict]:
         record = self.executor.store.get_record("run/" + handle.run_id)
         if record is None or record[1]["handle"] != handle.model_dump():
             raise RuntimeFault("run_unavailable")
-        while record[1].get("next_attempt"):
-            record = self.executor.store.get_record("run/" + record[1]["next_attempt"])
-            if record is None:
+        run_id, state = handle.run_id, record[1]
+        while state.get("next_attempt"):
+            run_id = state["next_attempt"]
+            child = self.executor.store.get_record("run/" + run_id)
+            if child is None:
                 raise RuntimeFault("run_unavailable")
-        return record[1]
+            state = child[1]
+        return run_id, state
+
+    def _resolved_record(self, handle: Handle) -> dict:
+        return self._resolved_attempt(handle)[1]
 
     @staticmethod
     def _is_settled(state: dict) -> bool:
@@ -614,9 +620,30 @@ class InlineScheduler:
         )
 
     async def start(self, handle: Handle, job_ref: BlobRef) -> None:
-        state = self._resolved_record(handle)
-        if handle.run_id in self._tasks or self._is_settled(state):
-            return
+        with self.executor.store.transaction() as db:
+            rec = self.executor.store.get_record("run/" + handle.run_id, db)
+            if rec is None or rec[1]["handle"] != handle.model_dump():
+                raise RuntimeFault("run_unavailable")
+            version, root_state = rec
+            active_state = root_state
+            while active_state.get("next_attempt"):
+                child = self.executor.store.get_record("run/" + active_state["next_attempt"], db)
+                if child is None:
+                    raise RuntimeFault("run_unavailable")
+                active_state = child[1]
+            if (
+                handle.run_id in self._tasks
+                or self._is_settled(active_state)
+                or root_state.get("claimed")
+                or root_state.get("inline_scheduled")
+            ):
+                return
+            self.executor.store.cas(
+                "run/" + handle.run_id,
+                version,
+                {**root_state, "inline_scheduled": True},
+                db,
+            )
         self._states[handle.run_id] = Status.QUEUED.value
         self._tasks[handle.run_id] = asyncio.create_task(self._execute(handle.run_id, job_ref))
 
@@ -672,16 +699,35 @@ class InlineScheduler:
         if task is not None:
             await asyncio.wait_for(asyncio.shield(task), timeout)
             return
-        state = self._resolved_record(handle)
-        if not self._is_settled(state):
+        root = self.executor.store.get_record("run/" + handle.run_id)
+        if root is None or root[1]["handle"] != handle.model_dump():
             raise RuntimeFault("run_unavailable")
+        state = self._resolved_record(handle)
+        if self._is_settled(state):
+            return
+        if not root[1].get("claimed") and not root[1].get("inline_scheduled"):
+            raise RuntimeFault("run_unavailable")
+        async with asyncio.timeout(timeout):
+            while not self._is_settled(self._resolved_record(handle)):
+                await asyncio.sleep(0.02)
 
     async def cancel(self, handle: Handle) -> bool:
         self._resolved_record(handle)
         changed = self.executor.cancel_fence(handle.run_id)
         task = self._tasks.get(handle.run_id)
-        if task is not None and not task.done():
-            task.cancel()
+        if task is not None:
+            if not task.done() and self._states.get(handle.run_id) != Status.QUEUED.value:
+                task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+            self._tasks.pop(handle.run_id, None)
+            self._states.pop(handle.run_id, None)
+        active_run_id, active_state = self._resolved_attempt(handle)
+        if (
+            not active_state["terminal"]
+            and active_state["cancelled"]
+            and (active_state.get("quiescent") or not active_state.get("claimed"))
+        ):
+            self.executor.record_failure(active_run_id, "cancelled")
+            self.executor.finalize(active_run_id)
         return changed

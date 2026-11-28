@@ -337,3 +337,118 @@ async def test_inline_scheduler_rejects_unknown_or_mismatched_handles(case):
         with pytest.raises(RuntimeFault, match="^run_unavailable$"):
             await coro
     assert Executor is not None and Profile is not None and Checkpoint is not None
+
+
+async def test_inline_scheduler_immediate_cancel_before_first_step_finalizes_and_reopens(case):
+    _, runtime = inline_runtime(case)
+    # Submit and cancel back-to-back in the same coroutine without yielding first.
+    handle = await runtime.submit(
+        prompt="Fictional immediate cancel",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="immediate-cancel",
+        session_id="immediate-cancel-session",
+    )
+    assert await runtime.cancel(handle) is True
+    result = await runtime.wait(handle, timeout=2)
+    assert result.status == Status.CANCELLED
+    assert result.error == "cancelled"
+    assert case.provider.boxes == []
+    assert runtime.sessions.get("immediate-cancel-session")["state"] == "open"
+    assert runtime.sessions.get("immediate-cancel-session")["active"] is None
+    # Session accepts a new submission immediately after queued cancellation.
+    followup = await runtime.run(
+        prompt="Fictional follow-up after queued cancel",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="immediate-cancel-followup",
+        session_id="immediate-cancel-session",
+    )
+    assert followup.status == Status.SUCCEEDED
+
+
+async def test_inline_scheduler_cancelling_recovery_pending_finalizes_and_releases_session(case):
+    class FlakyReadBox(FakeBox):
+        async def read_output(self, path, size):
+            raise RuntimeFault("collection_read_failed")
+
+    async def create_flaky(*args):
+        box = FlakyReadBox()
+        case.provider.boxes.append(box)
+        return box
+
+    case.provider.create = create_flaky
+    _, runtime = inline_runtime(case)
+    pending = await runtime.run(
+        prompt="Fictional recovery cancel",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="recovery-cancel-1",
+        session_id="recovery-cancel-session",
+    )
+    assert pending.status == Status.RECOVERY_PENDING
+    assert await runtime.cancel(pending.handle) is True
+    cancelled = await runtime.wait(pending.handle, timeout=2)
+    assert cancelled.status == Status.CANCELLED
+    assert cancelled.error == "cancelled"
+    assert runtime.sessions.get("recovery-cancel-session")["state"] == "open"
+    assert runtime.sessions.get("recovery-cancel-session")["active"] is None
+    assert await runtime.cancel(pending.handle) is False
+
+
+async def test_duplicate_submit_across_two_inline_schedulers_does_not_abort_owner(case):
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    executions = []
+
+    async def gated_run(prompt, gateway, checkpoint):
+        executions.append(prompt)
+        entered.set()
+        await gate.wait()
+        await gateway.invoke("submit_result", {"files": ["/output/synthetic.bin"]}, "submit-1")
+        return b'[{"synthetic_checkpoint":true}]'
+
+    case.harness.run = gated_run
+    _, runtime_a = inline_runtime(case)
+    executor_b = Executor(
+        store=case.store,
+        bindings=case.bindings,
+        sandbox=case.provider,
+        harness=case.harness,
+    )
+    scheduler_b = InlineScheduler(executor_b)
+    runtime_b = Runtime(
+        config=RuntimeConfig(case.profile, scheduler_b),
+        bindings=case.bindings,
+        store=case.store,
+    )
+
+    handle_a = await runtime_a.submit(
+        prompt="Fictional shared idempotent request",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="cross-scheduler-idempotent",
+        session_id="shared-inline-session",
+    )
+    await entered.wait()
+
+    # Duplicate submit on a second InlineScheduler sharing the store must observe, not re-claim.
+    handle_b = await runtime_b.submit(
+        prompt="Fictional shared idempotent request",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="cross-scheduler-idempotent",
+        session_id="shared-inline-session",
+    )
+    assert handle_b == handle_a
+    assert scheduler_b._tasks == {}
+
+    gate.set()
+    res_a, res_b = await asyncio.gather(
+        runtime_a.wait(handle_a, timeout=5),
+        runtime_b.wait(handle_b, timeout=5),
+    )
+    assert res_a.status == Status.SUCCEEDED
+    assert res_b.status == Status.SUCCEEDED
+    assert executions == ["Fictional shared idempotent request"]
+    assert len(case.provider.boxes) == 1
