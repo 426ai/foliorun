@@ -897,6 +897,104 @@ async def test_stopped_unclosed_event_loop_reconciles_wait_and_cancel_after_leas
         t_drain.join(timeout=5)
         assert drain_err == []
         assert h2["task"].done()
-        assert (await observer2.get(h2["handle"])).status == Status.CANCELLED
+        after_drain = await observer2.get(h2["handle"])
+        assert after_drain.status == Status.CANCELLED
+        assert after_drain.cleanup == "destroyed"
+        case.executor.update_run(h2["handle"].run_id, expires_at=0)
+        case.store.release_run(h2["handle"].run_id)
+        assert case.store.get_record("run/" + h2["handle"].run_id)[1]["released"] is True
     finally:
         h2["loop"].close()
+
+    # 3) When an unclosed loop stops BEFORE _claim and a takeover scheduler starts a live task,
+    #    cancelling via the ORIGINAL scheduler cancels the takeover task and destroys its sandbox.
+    stopped_holder = {}
+    orig_execute = case.executor.execute
+
+    def submit_unclaimed_and_stop():
+        loop_a = asyncio.new_event_loop()
+        stopped_holder["loop"] = loop_a
+
+        async def yield_before_claim(run_id, job_ref):
+            await asyncio.Event().wait()
+
+        case.executor.execute = yield_before_claim
+        sched_a = InlineScheduler(case.executor, lease_seconds=0.05)
+        rt_a = Runtime(
+            config=RuntimeConfig(case.profile, sched_a),
+            bindings=case.bindings,
+            store=case.store,
+        )
+        stopped_holder["runtime"] = rt_a
+        stopped_holder["scheduler"] = sched_a
+        stopped_holder["handle"] = loop_a.run_until_complete(
+            rt_a.submit(
+                prompt="Takeover cancel via original scheduler",
+                vfs=case.vfs,
+                tools=case.tools,
+                idempotency_key="takeover-cancel-orig",
+                session_id="takeover-cancel-orig-session",
+            )
+        )
+        stopped_holder["task"] = sched_a._tasks[stopped_holder["handle"].run_id]
+        # Restore real executor.execute before takeover scheduler starts!
+        case.executor.execute = orig_execute
+
+    t_stop = threading.Thread(target=submit_unclaimed_and_stop)
+    t_stop.start()
+    t_stop.join(timeout=5)
+    try:
+        assert not case.store.get_record("run/" + stopped_holder["handle"].run_id)[1].get("claimed")
+        await asyncio.sleep(0.08)
+
+        takeover_entered = asyncio.Event()
+
+        async def takeover_blocked_run(prompt, gateway, checkpoint):
+            takeover_entered.set()
+            await asyncio.Event().wait()
+
+        case.harness.run = takeover_blocked_run
+        boxes_before = len(case.provider.boxes)
+        sched_b = InlineScheduler(case.executor, lease_seconds=30.0)
+        rt_b = Runtime(
+            config=RuntimeConfig(case.profile, sched_b),
+            bindings=case.bindings,
+            store=case.store,
+        )
+        dup_handle = await rt_b.submit(
+            prompt="Takeover cancel via original scheduler",
+            vfs=case.vfs,
+            tools=case.tools,
+            idempotency_key="takeover-cancel-orig",
+            session_id="takeover-cancel-orig-session",
+        )
+        assert dup_handle == stopped_holder["handle"]
+        await takeover_entered.wait()
+        assert len(case.provider.boxes) == boxes_before + 1
+        takeover_box = case.provider.boxes[-1]
+        takeover_task = sched_b._tasks[dup_handle.run_id]
+
+        # Cancel through the ORIGINAL runtime/scheduler on this active loop!
+        assert await stopped_holder["runtime"].cancel(dup_handle) is True
+        assert takeover_task.done()
+        assert takeover_box.destroyed is True
+        final_res = await rt_b.get(dup_handle)
+        assert final_res.status == Status.CANCELLED
+        assert final_res.cleanup == "destroyed"
+    finally:
+        cleanup_err = []
+
+        def close_stopped_loop():
+            try:
+                try:
+                    stopped_holder["loop"].run_until_complete(stopped_holder["task"])
+                except asyncio.CancelledError:
+                    pass
+                stopped_holder["loop"].close()
+            except BaseException as exc:  # pragma: no cover
+                cleanup_err.append(exc)
+
+        t_close = threading.Thread(target=close_stopped_loop)
+        t_close.start()
+        t_close.join(timeout=5)
+        assert cleanup_err == []

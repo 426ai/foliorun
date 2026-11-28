@@ -6,6 +6,7 @@ import time
 from contextlib import suppress
 from contextvars import ContextVar
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 from .collection import Collector
 from .contracts import (
@@ -30,6 +31,7 @@ from .vfs import MATERIALIZED, LazyFiles, validate_catalog
 logger = logging.getLogger(__name__)
 _INLINE_FENCE: ContextVar[tuple[str, str, int] | None] = ContextVar("_INLINE_FENCE", default=None)
 _ACTIVE_INLINE_TASKS: dict[tuple[object, str, str], asyncio.Task[str]] = {}
+_TASK_STATES: WeakKeyDictionary[asyncio.Task[str], str] = WeakKeyDictionary()
 
 
 class Executor:
@@ -309,6 +311,23 @@ class Executor:
         self.update_run(run_id, prepared=prepared)
         return prepared
 
+    def _record_sandbox_destroyed(self, run_id, sandbox_id):
+        if not sandbox_id:
+            return
+        with self.store.transaction() as db:
+            old = self.store.get_record("run/" + run_id, db)
+            if (
+                old is None
+                or old[1].get("released")
+                or old[1].get("sandbox_id") != sandbox_id
+                or old[1].get("cleanup") == "destroyed"
+            ):
+                return
+            updated = {**old[1], "cleanup": "destroyed"}
+            if updated.get("result"):
+                updated["result"] = {**updated["result"], "cleanup": "destroyed"}
+            self.store.cas("run/" + run_id, old[0], updated, db)
+
     async def _destroy(self, run_id, box):
         try:
             await asyncio.shield(box.destroy())
@@ -317,8 +336,7 @@ class Executor:
                 self.update_run(run_id, cleanup="pending")
             logger.warning("foliorun_cleanup_pending", extra={"run_id": run_id})
             return
-        with suppress(RuntimeFault):
-            self.update_run(run_id, cleanup="destroyed")
+        self._record_sandbox_destroyed(run_id, box.id)
 
     async def recover_collection(self, run_id, expected_manifest_hash):
         """Bounded collector-only recovery, with durable per-item receipts and no model replay."""
@@ -655,14 +673,18 @@ class InlineScheduler:
 
     def _registered_task(self, run_id: str) -> asyncio.Task[str] | None:
         key = self._task_key(run_id)
-        task = self._tasks.get(run_id) or _ACTIVE_INLINE_TASKS.get(key)
-        if task is None or task.done() or task.get_loop().is_closed():
-            if self._tasks.get(run_id) is task:
-                self._tasks.pop(run_id, None)
-            if _ACTIVE_INLINE_TASKS.get(key) is task:
-                _ACTIVE_INLINE_TASKS.pop(key, None)
-            return None
-        return task
+        shared = _ACTIVE_INLINE_TASKS.get(key)
+        if shared is not None and (shared.done() or shared.get_loop().is_closed()):
+            _ACTIVE_INLINE_TASKS.pop(key, None)
+            shared = None
+        local = self._tasks.get(run_id)
+        if local is not None and (local.done() or local.get_loop().is_closed()):
+            self._tasks.pop(run_id, None)
+            self._states.pop(run_id, None)
+            local = None
+        if shared is not None:
+            return shared
+        return local
 
     def _live_task(self, run_id: str) -> asyncio.Task[str] | None:
         task = self._registered_task(run_id)
@@ -818,6 +840,7 @@ class InlineScheduler:
             )
         self._states[handle.run_id] = Status.QUEUED.value
         task = asyncio.create_task(self._execute(handle.run_id, job_ref, owner=owner, fence=fence))
+        _TASK_STATES[task] = Status.QUEUED.value
         self._tasks[handle.run_id] = task
         _ACTIVE_INLINE_TASKS[self._task_key(handle.run_id)] = task
 
@@ -853,6 +876,9 @@ class InlineScheduler:
                 )
 
     async def _execute(self, root_run_id: str, job_ref: BlobRef, *, owner: str, fence: int) -> str:
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            _TASK_STATES[current_task] = Status.RUNNING.value
         self._states[root_run_id] = Status.RUNNING.value
         run_id, current_ref = root_run_id, job_ref
         fence_token = _INLINE_FENCE.set((root_run_id, owner, fence))
@@ -896,6 +922,8 @@ class InlineScheduler:
                 current_ref = BlobRef.model_validate(child["job_ref"])
             if not self._owns_lease(root_run_id, owner, fence):
                 return Status.FAILED.value
+            if current_task is not None:
+                _TASK_STATES[current_task] = Status.COLLECTING.value
             self._states[root_run_id] = Status.COLLECTING.value
             try:
                 terminal = self.executor.finalize(run_id)
@@ -903,6 +931,8 @@ class InlineScheduler:
                 if not self._owns_lease(root_run_id, owner, fence):
                     return Status.FAILED.value
                 raise
+            if current_task is not None:
+                _TASK_STATES[current_task] = terminal
             self._states[root_run_id] = terminal
             return terminal
         finally:
@@ -910,12 +940,13 @@ class InlineScheduler:
             with suppress(asyncio.CancelledError):
                 await renewer
             _INLINE_FENCE.reset(fence_token)
-            current_task = asyncio.current_task()
+            if current_task is not None:
+                _TASK_STATES.pop(current_task, None)
             if self._tasks.get(root_run_id) is current_task:
                 self._tasks.pop(root_run_id, None)
+                self._states.pop(root_run_id, None)
             if _ACTIVE_INLINE_TASKS.get(key) is current_task:
                 _ACTIVE_INLINE_TASKS.pop(key, None)
-            self._states.pop(root_run_id, None)
 
     async def status(self, handle: Handle) -> str:
         state = self._resolved_record(handle)
@@ -923,9 +954,11 @@ class InlineScheduler:
             return state["result"]["status"]
         if (state.get("prepared") or {}).get("status") == "RECOVERY_PENDING":
             return Status.RECOVERY_PENDING.value
-        key_state = self._states.get(handle.run_id)
-        if key_state is not None:
-            return key_state
+        live = self._live_task(handle.run_id)
+        if live is not None:
+            task_state = _TASK_STATES.get(live)
+            if task_state is not None:
+                return task_state
         return Status.RUNNING.value if state.get("claimed") else Status.QUEUED.value
 
     async def wait(self, handle: Handle, timeout: float | None = None) -> None:
@@ -964,16 +997,25 @@ class InlineScheduler:
         key = self._task_key(handle.run_id)
         local_task = self._same_loop_task(handle.run_id)
         reg_task = self._registered_task(handle.run_id)
+        stale_local = self._tasks.get(handle.run_id)
+        if stale_local is not None and stale_local is not reg_task:
+            stale_loop = stale_local.get_loop()
+            if not stale_local.done() and not stale_loop.is_closed():
+                with suppress(RuntimeError):
+                    stale_loop.call_soon_threadsafe(stale_local.cancel)
+            self._tasks.pop(handle.run_id, None)
+            self._states.pop(handle.run_id, None)
         if local_task is not None:
-            if not local_task.done() and self._states.get(handle.run_id) != Status.QUEUED.value:
+            if not local_task.done() and _TASK_STATES.get(local_task) != Status.QUEUED.value:
                 local_task.cancel()
             with suppress(asyncio.CancelledError):
                 await local_task
+            _TASK_STATES.pop(local_task, None)
             if self._tasks.get(handle.run_id) is local_task:
                 self._tasks.pop(handle.run_id, None)
+                self._states.pop(handle.run_id, None)
             if _ACTIVE_INLINE_TASKS.get(key) is local_task:
                 _ACTIVE_INLINE_TASKS.pop(key, None)
-            self._states.pop(handle.run_id, None)
         elif reg_task is not None:
             loop = reg_task.get_loop()
             if not loop.is_closed():
