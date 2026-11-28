@@ -356,6 +356,10 @@ async def test_inline_scheduler_immediate_cancel_before_first_step_finalizes_and
     assert case.provider.boxes == []
     assert runtime.sessions.get("immediate-cancel-session")["state"] == "open"
     assert runtime.sessions.get("immediate-cancel-session")["active"] is None
+    # Unclaimed cancelled runs are quiescent and releasable once retention expires.
+    case.executor.update_run(handle.run_id, expires_at=0)
+    case.store.release_run(handle.run_id)
+    assert case.store.get_record("run/" + handle.run_id)[1]["released"] is True
     # Session accepts a new submission immediately after queued cancellation.
     followup = await runtime.run(
         prompt="Fictional follow-up after queued cancel",
@@ -452,3 +456,108 @@ async def test_duplicate_submit_across_two_inline_schedulers_does_not_abort_owne
     assert res_b.status == Status.SUCCEEDED
     assert executions == ["Fictional shared idempotent request"]
     assert len(case.provider.boxes) == 1
+
+
+async def test_expired_inline_lease_takes_over_unclaimed_and_reconciles_claimed(case):
+    with pytest.raises(RuntimeFault, match="^invalid_lease_seconds$"):
+        InlineScheduler(case.executor, lease_seconds=0)
+
+    # 1) Simulate a crashed worker that wrote an inline_lease before _claim, then died.
+    async def crash_before_start(handle, job_ref):
+        rec = case.store.get_record("run/" + handle.run_id)
+        case.store.cas(
+            "run/" + handle.run_id,
+            rec[0],
+            {
+                **rec[1],
+                "inline_lease": {"owner": "dead-worker-1", "fence": 1, "expires_at": 0.0},
+            },
+        )
+
+    case.scheduler.start = crash_before_start
+    orphan_handle = await case.runtime.submit(
+        prompt="Fictional unclaimed retry",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="crash-unclaimed-1",
+        session_id="crash-unclaimed-session",
+    )
+    _, recovery_runtime = inline_runtime(case)
+    # Retry with same idempotency key takes over cleanly with fence=2 and executes once.
+    recovered = await recovery_runtime.run(
+        prompt="Fictional unclaimed retry",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="crash-unclaimed-1",
+        session_id="crash-unclaimed-session",
+    )
+    assert recovered.handle == orphan_handle
+    assert recovered.status == Status.SUCCEEDED
+    assert case.store.get_record("run/" + orphan_handle.run_id)[1]["inline_lease"]["fence"] == 2
+
+    # 2) Simulate a crashed worker that ALREADY claimed the run (unknown model/tool window),
+    # then its inline_lease expired: retry reconciles to NEEDS_REVIEW without replaying!
+    harness_calls_before = case.harness.calls
+
+    async def crash_after_claim(handle, job_ref):
+        rec = case.store.get_record("run/" + handle.run_id)
+        case.store.cas(
+            "run/" + handle.run_id,
+            rec[0],
+            {
+                **rec[1],
+                "claimed": True,
+                "lease": {"owner": "dead-exec", "fence": 1, "expires_at": 0.0},
+                "inline_lease": {"owner": "dead-worker-2", "fence": 1, "expires_at": 0.0},
+            },
+        )
+
+    case.scheduler.start = crash_after_claim
+    claimed_handle = await case.runtime.submit(
+        prompt="Fictional claimed crash",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="crash-claimed-1",
+        session_id="crash-claimed-session",
+    )
+    reconciled = await recovery_runtime.run(
+        prompt="Fictional claimed crash",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="crash-claimed-1",
+        session_id="crash-claimed-session",
+    )
+    assert reconciled.handle == claimed_handle
+    assert reconciled.status == Status.NEEDS_REVIEW
+    assert reconciled.error == "unknown_execution_window"
+    assert case.harness.calls == harness_calls_before
+    assert recovery_runtime.sessions.get("crash-claimed-session")["state"] == "review"
+    assert recovery_runtime.sessions.get("crash-claimed-session")["active"] is None
+
+    # 3) Stale fenced owner cannot claim after takeover increments inline_lease.fence.
+    from foliorun.execution import _INLINE_FENCE
+
+    case.scheduler.start = crash_before_start
+    fenced_handle = await case.runtime.submit(
+        prompt="Fictional fenced attempt",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="fenced-owner-test",
+        session_id="fenced-owner-session",
+    )
+    rec = case.store.get_record("run/" + fenced_handle.run_id)
+    job_ref = BlobRef.model_validate(rec[1]["job_ref"])
+    case.store.cas(
+        "run/" + fenced_handle.run_id,
+        rec[0],
+        {
+            **rec[1],
+            "inline_lease": {"owner": "new-owner", "fence": 2, "expires_at": 9999999999.0},
+        },
+    )
+    token = _INLINE_FENCE.set((fenced_handle.run_id, "stale-owner", 1))
+    try:
+        with pytest.raises(RuntimeFault, match="^publication_fenced$"):
+            await case.executor.execute(fenced_handle.run_id, job_ref)
+    finally:
+        _INLINE_FENCE.reset(token)

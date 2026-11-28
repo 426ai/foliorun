@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from contextlib import suppress
+from contextvars import ContextVar
 from uuid import uuid4
 
 from .collection import Collector
@@ -27,6 +28,8 @@ from .tools import Gateway
 from .vfs import MATERIALIZED, LazyFiles, validate_catalog
 
 logger = logging.getLogger(__name__)
+_INLINE_FENCE: ContextVar[tuple[str, str, int] | None] = ContextVar("_INLINE_FENCE", default=None)
+_ACTIVE_INLINE_TASKS: dict[tuple[object, str, str], asyncio.Task[str]] = {}
 
 
 class Executor:
@@ -60,8 +63,21 @@ class Executor:
         )
 
     def _claim(self, run_id, job, profile):
+        fence_ctx = _INLINE_FENCE.get()
         with self.store.transaction() as db:
             current = self.store.get_record("run/" + run_id, db)
+            if fence_ctx is not None:
+                root_rec = (
+                    current
+                    if fence_ctx[0] == run_id
+                    else self.store.get_record("run/" + fence_ctx[0], db)
+                )
+                inline_lease = (root_rec[1].get("inline_lease") if root_rec else None) or {}
+                if (
+                    inline_lease.get("owner") != fence_ctx[1]
+                    or inline_lease.get("fence") != fence_ctx[2]
+                ):
+                    raise RuntimeFault("publication_fenced")
             if current[1]["cancelled"]:
                 return self.record_failure(run_id, "cancelled", db=db)
             if current[1].get("claimed"):
@@ -576,6 +592,7 @@ class Executor:
                 rec[0],
                 {
                     **record,
+                    "quiescent": bool(record.get("quiescent") or not record.get("claimed")),
                     "terminal": True,
                     "result": result.model_dump(),
                 },
@@ -587,15 +604,76 @@ class Executor:
 class InlineScheduler:
     """In-process scheduler for hosts that drive Executor inside their own coroutine or activity."""
 
-    def __init__(self, executor: Executor, *, unhandled_error_code: str = "adapter_failed"):
+    def __init__(
+        self,
+        executor: Executor,
+        *,
+        unhandled_error_code: str = "adapter_failed",
+        lease_seconds: float = 30.0,
+    ):
         if not isinstance(unhandled_error_code, str) or not unhandled_error_code or any(
             ch.isspace() for ch in unhandled_error_code
         ):
             raise RuntimeFault("invalid_failure_code")
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or lease_seconds <= 0
+        ):
+            raise RuntimeFault("invalid_lease_seconds")
         self.executor = executor
         self.unhandled_error_code = unhandled_error_code
+        self.lease_seconds = float(lease_seconds)
         self._tasks: dict[str, asyncio.Task[str]] = {}
         self._states: dict[str, str] = {}
+
+    def _task_key(self, run_id: str) -> tuple[object, str, str]:
+        repo = self.executor.store.repository
+        root = getattr(repo, "root", None)
+        identity = str(root) if root is not None else id(repo)
+        return (identity, self.executor.store.scope, run_id)
+
+    def _live_task(self, run_id: str) -> asyncio.Task[str] | None:
+        task = self._tasks.get(run_id) or _ACTIVE_INLINE_TASKS.get(self._task_key(run_id))
+        return task if task is not None and not task.done() else None
+
+    @staticmethod
+    def _lease_active(root_state: dict, now: float | None = None) -> bool:
+        lease = root_state.get("inline_lease")
+        if not isinstance(lease, dict):
+            return False
+        return float(lease.get("expires_at", 0)) > (time.time() if now is None else now)
+
+    def _owns_lease(self, root_run_id: str, owner: str, fence: int) -> bool:
+        rec = self.executor.store.get_record("run/" + root_run_id)
+        if rec is None:
+            return False
+        lease = rec[1].get("inline_lease") or {}
+        return lease.get("owner") == owner and lease.get("fence") == fence
+
+    def _reconcile_abandoned_claim(self, active_run_id: str, active_state: dict) -> None:
+        if self._is_settled(active_state):
+            return
+        state = Collector(self.executor.store).state(active_run_id)
+        if (
+            state
+            and state["seal_ref"]
+            and active_state.get("agent_finished")
+            and not active_state["cancelled"]
+        ):
+            self.executor.update_run(
+                active_run_id,
+                prepared={
+                    "status": "RECOVERY_PENDING",
+                    "error": "collection_failed",
+                    "collection_ref": state["seal_ref"],
+                },
+                quiescent=True,
+            )
+            return
+        code = "cancelled" if active_state["cancelled"] else "unknown_execution_window"
+        self.executor.record_failure(active_run_id, code)
+        self.executor.finalize(active_run_id)
 
     def _resolved_attempt(self, handle: Handle) -> tuple[str, dict]:
         record = self.executor.store.get_record("run/" + handle.run_id)
@@ -620,45 +698,91 @@ class InlineScheduler:
         )
 
     async def start(self, handle: Handle, job_ref: BlobRef) -> None:
+        if self._live_task(handle.run_id) is not None:
+            return
+        reconcile_target = None
+        owner = uuid4().hex
+        fence = 0
         with self.executor.store.transaction() as db:
             rec = self.executor.store.get_record("run/" + handle.run_id, db)
             if rec is None or rec[1]["handle"] != handle.model_dump():
                 raise RuntimeFault("run_unavailable")
             version, root_state = rec
-            active_state = root_state
+            active_run_id, active_state = handle.run_id, root_state
             while active_state.get("next_attempt"):
-                child = self.executor.store.get_record("run/" + active_state["next_attempt"], db)
+                active_run_id = active_state["next_attempt"]
+                child = self.executor.store.get_record("run/" + active_run_id, db)
                 if child is None:
                     raise RuntimeFault("run_unavailable")
                 active_state = child[1]
-            if (
-                handle.run_id in self._tasks
-                or self._is_settled(active_state)
-                or root_state.get("claimed")
-                or root_state.get("inline_scheduled")
-            ):
+            if self._is_settled(active_state) or self._lease_active(root_state):
                 return
-            self.executor.store.cas(
-                "run/" + handle.run_id,
-                version,
-                {**root_state, "inline_scheduled": True},
-                db,
-            )
+            if active_state.get("claimed"):
+                reconcile_target = (active_run_id, active_state)
+            else:
+                prior = root_state.get("inline_lease") or {}
+                fence = int(prior.get("fence", 0)) + 1
+                lease = {
+                    "owner": owner,
+                    "fence": fence,
+                    "expires_at": time.time() + self.lease_seconds,
+                }
+                self.executor.store.cas(
+                    "run/" + handle.run_id,
+                    version,
+                    {**root_state, "inline_lease": lease},
+                    db,
+                )
+        if reconcile_target is not None:
+            self._reconcile_abandoned_claim(*reconcile_target)
+            return
         self._states[handle.run_id] = Status.QUEUED.value
-        self._tasks[handle.run_id] = asyncio.create_task(self._execute(handle.run_id, job_ref))
+        task = asyncio.create_task(
+            self._execute(handle.run_id, job_ref, owner=owner, fence=fence)
+        )
+        self._tasks[handle.run_id] = task
+        _ACTIVE_INLINE_TASKS[self._task_key(handle.run_id)] = task
 
-    async def _execute(self, root_run_id: str, job_ref: BlobRef) -> str:
+    async def _renew_lease(self, root_run_id: str, owner: str, fence: int) -> None:
+        interval = min(self.lease_seconds / 3.0, 5.0)
+        while True:
+            await asyncio.sleep(interval)
+            with self.executor.store.transaction() as db:
+                rec = self.executor.store.get_record("run/" + root_run_id, db)
+                if rec is None or rec[1]["terminal"]:
+                    return
+                lease = rec[1].get("inline_lease") or {}
+                if lease.get("owner") != owner or lease.get("fence") != fence:
+                    return
+                self.executor.store.cas(
+                    "run/" + root_run_id,
+                    rec[0],
+                    {
+                        **rec[1],
+                        "inline_lease": {**lease, "expires_at": time.time() + self.lease_seconds},
+                    },
+                    db,
+                )
+
+    async def _execute(self, root_run_id: str, job_ref: BlobRef, *, owner: str, fence: int) -> str:
         self._states[root_run_id] = Status.RUNNING.value
         run_id, current_ref = root_run_id, job_ref
+        fence_token = _INLINE_FENCE.set((root_run_id, owner, fence))
+        renewer = asyncio.create_task(self._renew_lease(root_run_id, owner, fence))
+        key = self._task_key(root_run_id)
         try:
             for _ in range(6):
                 try:
                     await self.executor.execute(run_id, current_ref)
                     child = self.executor.reserve_fallback(run_id)
                 except RuntimeFault as exc:
+                    if not self._owns_lease(root_run_id, owner, fence):
+                        return Status.FAILED.value
                     self.executor.record_failure(run_id, exc.code, detail=exc.detail)
                     break
                 except asyncio.CancelledError:
+                    if not self._owns_lease(root_run_id, owner, fence):
+                        return Status.CANCELLED.value
                     current = self.executor.store.get_record("run/" + run_id)
                     if current is not None and not current[1]["terminal"]:
                         code = (
@@ -669,18 +793,34 @@ class InlineScheduler:
                         self.executor.record_failure(run_id, code)
                     break
                 except Exception:
+                    if not self._owns_lease(root_run_id, owner, fence):
+                        return Status.NEEDS_REVIEW.value
                     self.executor.record_failure(run_id, self.unhandled_error_code)
                     break
                 if child is None:
                     break
                 run_id = child["run_id"]
                 current_ref = BlobRef.model_validate(child["job_ref"])
+            if not self._owns_lease(root_run_id, owner, fence):
+                return self._resolved_attempt(
+                    Handle.model_validate(
+                        self.executor.store.get_record("run/" + root_run_id)[1]["handle"]
+                    )
+                )[1].get("status", Status.FAILED.value)
             self._states[root_run_id] = Status.COLLECTING.value
             terminal = self.executor.finalize(run_id)
             self._states[root_run_id] = terminal
             return terminal
         finally:
-            self._tasks.pop(root_run_id, None)
+            renewer.cancel()
+            with suppress(asyncio.CancelledError):
+                await renewer
+            _INLINE_FENCE.reset(fence_token)
+            current_task = asyncio.current_task()
+            if self._tasks.get(root_run_id) is current_task:
+                self._tasks.pop(root_run_id, None)
+            if _ACTIVE_INLINE_TASKS.get(key) is current_task:
+                _ACTIVE_INLINE_TASKS.pop(key, None)
             self._states.pop(root_run_id, None)
 
     async def status(self, handle: Handle) -> str:
@@ -689,44 +829,67 @@ class InlineScheduler:
             return state["result"]["status"]
         if (state.get("prepared") or {}).get("status") == "RECOVERY_PENDING":
             return Status.RECOVERY_PENDING.value
-        return self._states.get(
-            handle.run_id,
-            Status.RUNNING.value if state.get("claimed") else Status.QUEUED.value,
-        )
+        key_state = self._states.get(handle.run_id)
+        if key_state is not None:
+            return key_state
+        if self._live_task(handle.run_id) is not None:
+            return Status.RUNNING.value if state.get("claimed") else Status.QUEUED.value
+        return Status.RUNNING.value if state.get("claimed") else Status.QUEUED.value
 
     async def wait(self, handle: Handle, timeout: float | None = None) -> None:
-        task = self._tasks.get(handle.run_id)
+        task = self._tasks.get(handle.run_id) or _ACTIVE_INLINE_TASKS.get(
+            self._task_key(handle.run_id)
+        )
         if task is not None:
             await asyncio.wait_for(asyncio.shield(task), timeout)
             return
         root = self.executor.store.get_record("run/" + handle.run_id)
         if root is None or root[1]["handle"] != handle.model_dump():
             raise RuntimeFault("run_unavailable")
-        state = self._resolved_record(handle)
+        active_run_id, state = self._resolved_attempt(handle)
         if self._is_settled(state):
             return
-        if not root[1].get("claimed") and not root[1].get("inline_scheduled"):
+        if not state.get("claimed") and not root[1].get("inline_lease"):
             raise RuntimeFault("run_unavailable")
         async with asyncio.timeout(timeout):
-            while not self._is_settled(self._resolved_record(handle)):
+            while True:
+                active_run_id, state = self._resolved_attempt(handle)
+                if self._is_settled(state):
+                    return
+                root_rec = self.executor.store.get_record("run/" + handle.run_id)
+                if root_rec is None or not self._lease_active(root_rec[1]):
+                    if state.get("claimed"):
+                        self._reconcile_abandoned_claim(active_run_id, state)
+                        return
+                    raise RuntimeFault("run_unavailable")
                 await asyncio.sleep(0.02)
 
     async def cancel(self, handle: Handle) -> bool:
         self._resolved_record(handle)
         changed = self.executor.cancel_fence(handle.run_id)
-        task = self._tasks.get(handle.run_id)
+        key = self._task_key(handle.run_id)
+        task = self._tasks.get(handle.run_id) or _ACTIVE_INLINE_TASKS.get(key)
         if task is not None:
             if not task.done() and self._states.get(handle.run_id) != Status.QUEUED.value:
                 task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
-            self._tasks.pop(handle.run_id, None)
+            if self._tasks.get(handle.run_id) is task:
+                self._tasks.pop(handle.run_id, None)
+            if _ACTIVE_INLINE_TASKS.get(key) is task:
+                _ACTIVE_INLINE_TASKS.pop(key, None)
             self._states.pop(handle.run_id, None)
+        root_rec = self.executor.store.get_record("run/" + handle.run_id)
+        lease_expired = root_rec is None or not self._lease_active(root_rec[1])
         active_run_id, active_state = self._resolved_attempt(handle)
         if (
             not active_state["terminal"]
             and active_state["cancelled"]
-            and (active_state.get("quiescent") or not active_state.get("claimed"))
+            and (
+                active_state.get("quiescent")
+                or not active_state.get("claimed")
+                or (task is None and lease_expired)
+            )
         ):
             self.executor.record_failure(active_run_id, "cancelled")
             self.executor.finalize(active_run_id)
