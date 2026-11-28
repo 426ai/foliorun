@@ -69,9 +69,9 @@ class TemporalActivities:
                     request["run_id"], BlobRef.model_validate(request["job_ref"])
                 )
             except RuntimeFault as exc:
-                self.executor._failure(request["run_id"], exc.code, detail=exc.detail)
+                self.executor.record_failure(request["run_id"], exc.code, detail=exc.detail)
             except Exception:
-                self.executor._failure(request["run_id"], "unknown_execution_window")
+                self.executor.record_failure(request["run_id"], "unknown_execution_window")
             return "receipt_persisted"
         finally:
             task.cancel()

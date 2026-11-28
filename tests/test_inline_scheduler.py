@@ -1,0 +1,339 @@
+"""InlineScheduler and Executor.record_failure lifecycle guarantees."""
+
+import asyncio
+
+import pytest
+from conftest import FakeBox
+
+from foliorun import (
+    Executor,
+    FallbackPolicy,
+    Handle,
+    InlineScheduler,
+    MemoryFS,
+    Profile,
+    Runtime,
+    RuntimeConfig,
+    RuntimeFault,
+    SafeError,
+    Status,
+    WaitTimeout,
+)
+from foliorun.contracts import BlobRef, Checkpoint
+
+PRIVATE = "synthetic-private-scheduler-marker"
+
+
+def inline_runtime(case, *, unhandled_error_code="adapter_failed"):
+    scheduler = InlineScheduler(case.executor, unhandled_error_code=unhandled_error_code)
+    runtime = Runtime(
+        config=RuntimeConfig(case.profile, scheduler),
+        bindings=case.bindings,
+        store=case.store,
+    )
+    return scheduler, runtime
+
+
+async def test_inline_scheduler_runs_round_and_handles_idempotent_submit(case, tmp_path):
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+    calls = []
+
+    async def gated_run(prompt, gateway, checkpoint):
+        calls.append(prompt)
+        entered.set()
+        await gate.wait()
+        await gateway.invoke("submit_result", {"files": ["/output/synthetic.bin"]}, "submit-1")
+        return b'[{"synthetic_checkpoint":true}]'
+
+    case.harness.run = gated_run
+    scheduler, runtime = inline_runtime(case)
+    handle = await runtime.submit(
+        prompt="Fictional inline request",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="inline-idempotent",
+    )
+    await entered.wait()
+    # In-flight polling and idempotent re-submission must not start a duplicate task.
+    assert (await runtime.get(handle)).status == Status.RUNNING
+    assert await runtime.submit(
+        prompt="Fictional inline request",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="inline-idempotent",
+    ) == handle
+    with pytest.raises(WaitTimeout) as timeout_err:
+        await runtime.wait(handle, timeout=0.01)
+    assert timeout_err.value.handle == handle
+
+    gate.set()
+    result = await runtime.wait(handle, timeout=5)
+    assert result.status == Status.SUCCEEDED
+    assert len(result.artifacts) == 1
+    assert calls == ["Fictional inline request"]
+    assert scheduler._tasks == {} and scheduler._states == {}
+
+    # Post-completion idempotent submit and wait remain safe no-ops.
+    assert await runtime.submit(
+        prompt="Fictional inline request",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="inline-idempotent",
+    ) == handle
+    assert (await runtime.wait(handle, timeout=1)).status == Status.SUCCEEDED
+    out = tmp_path / "downloaded.bin"
+    await runtime.artifacts.download_to(result.artifacts[0], out, expires_at=result.expires_at)
+    assert out.read_bytes() == b"entirely fictional binary\x00\xff\n"
+
+
+async def test_inline_scheduler_cancellation_fences_destroys_sandbox_and_reopens_session(case):
+    entered = asyncio.Event()
+
+    async def blocked_run(prompt, gateway, checkpoint):
+        entered.set()
+        await asyncio.Event().wait()
+
+    case.harness.run = blocked_run
+    _, runtime = inline_runtime(case)
+    handle = await runtime.submit(
+        prompt="Fictional cancellable run",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="inline-cancel",
+        session_id="inline-session",
+    )
+    waiter = asyncio.create_task(runtime.wait(handle, timeout=5))
+    await entered.wait()
+
+    assert await runtime.cancel(handle) is True
+    result = await waiter
+    assert result.status == Status.CANCELLED
+    assert result.error == "cancelled"
+    assert case.provider.boxes[0].destroyed is True
+    assert runtime.sessions.get("inline-session")["state"] == "open"
+    assert runtime.sessions.get("inline-session")["active"] is None
+    assert await runtime.cancel(handle) is False
+
+
+async def test_inline_scheduler_activity_outer_cancellation_pattern(case):
+    entered = asyncio.Event()
+
+    async def blocked_run(prompt, gateway, checkpoint):
+        entered.set()
+        await asyncio.Event().wait()
+
+    case.harness.run = blocked_run
+    _, runtime = inline_runtime(case)
+
+    async def host_activity():
+        handle = None
+        try:
+            handle = await runtime.submit(
+                prompt="Fictional host activity",
+                vfs=case.vfs,
+                tools=case.tools,
+                idempotency_key="host-activity-cancel",
+            )
+            return await runtime.wait(handle, timeout=30), handle
+        except BaseException:
+            if handle is not None:
+                await asyncio.shield(runtime.cancel(handle))
+            raise
+
+    activity_task = asyncio.create_task(host_activity())
+    await entered.wait()
+    activity_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await activity_task
+
+    rows = case.store.repository.scan("run/")
+    assert len(rows) == 1
+    persisted = rows[0][2]
+    assert persisted["terminal"] is True
+    assert persisted["result"]["status"] == "CANCELLED"
+    assert persisted["result"]["error"] == "cancelled"
+    assert case.provider.boxes[0].destroyed is True
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_status", "expected_error", "expected_cause"),
+    [
+        (
+            RuntimeFault(
+                "model_output_truncated",
+                detail=SafeError(cause="output_truncated", finish_reason="length", truncated=True),
+            ),
+            Status.FAILED,
+            "model_output_truncated",
+            "output_truncated",
+        ),
+        (
+            RuntimeError(PRIVATE),
+            Status.NEEDS_REVIEW,
+            "adapter_failed",
+            None,
+        ),
+    ],
+)
+async def test_inline_scheduler_records_faults_and_sanitizes_unexpected_executor_errors(
+    case, monkeypatch, exc, expected_status, expected_error, expected_cause
+):
+    async def broken_execute(run_id, job_ref):
+        raise exc
+
+    monkeypatch.setattr(case.executor, "execute", broken_execute)
+    _, runtime = inline_runtime(case)
+    result = await runtime.run(
+        prompt="Fictional fault",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key=f"fault-{expected_error}",
+    )
+    assert result.status == expected_status
+    assert result.error == expected_error
+    if expected_cause is not None:
+        assert result.error_detail is not None
+        assert result.error_detail.cause == expected_cause
+    assert PRIVATE not in result.model_dump_json()
+
+
+async def test_inline_scheduler_supports_native_restore_fallback(case):
+    case.profile = case.profile.model_copy(update={"fallback": FallbackPolicy(max_attempts=1)})
+    case.bindings.install_profile(case.profile)
+    _, runtime = inline_runtime(case)
+
+    first = await runtime.run(
+        prompt="Round one",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="fallback-r1",
+        session_id="fallback-session",
+    )
+    assert first.status == Status.SUCCEEDED
+
+    attempts = []
+
+    def restore_once_broken(body):
+        attempts.append(body)
+        if len(attempts) == 1:
+            raise ValueError(PRIVATE)
+        return body
+
+    case.harness.restore = restore_once_broken
+    second = await runtime.run(
+        prompt="Round two",
+        vfs=MemoryFS({}),
+        tools=case.tools,
+        idempotency_key="fallback-r2",
+        session_id="fallback-session",
+        session_revision=1,
+    )
+    assert second.status == Status.SUCCEEDED
+    assert second.attempt_of is not None
+    assert len(attempts) == 1
+    assert len(runtime.session_versions("fallback-session")) == 2
+    assert PRIVATE not in second.model_dump_json()
+
+
+async def test_inline_scheduler_preserves_recovery_pending_for_collector_recovery(case):
+    class FlakyReadBox(FakeBox):
+        def __init__(self):
+            super().__init__()
+            self.fail_once = True
+
+        async def read_output(self, path, size):
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeFault("collection_read_failed")
+            return await super().read_output(path, size)
+
+    async def create_flaky(*args):
+        box = FlakyReadBox()
+        case.provider.boxes.append(box)
+        return box
+
+    case.provider.create = create_flaky
+    _, runtime = inline_runtime(case)
+    result = await runtime.run(
+        prompt="Fictional collection recovery",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="inline-recovery",
+    )
+    assert result.status == Status.RECOVERY_PENDING
+    assert result.collection_ref is not None
+    await case.executor.recover_collection(result.handle.run_id, result.collection_ref.sha256)
+    recovered = await runtime.get(result.handle)
+    assert recovered.status == Status.SUCCEEDED
+    assert len(recovered.artifacts) == 1
+
+
+async def test_executor_record_failure_public_contract_and_legacy_alias(case):
+    async def no_start(*args):
+        pass
+
+    case.scheduler.start = no_start
+    with pytest.raises(RuntimeFault, match="^run_unavailable$"):
+        case.executor.record_failure("missing-run", "adapter_failed")
+    with pytest.raises(RuntimeFault, match="^invalid_failure_code$"):
+        case.executor.record_failure("missing-run", "")
+    with pytest.raises(RuntimeFault, match="^invalid_failure_code$"):
+        InlineScheduler(case.executor, unhandled_error_code="bad code")
+
+    first = await case.runtime.submit(
+        prompt="Fictional record_failure",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="record-failure-1",
+    )
+    detail = SafeError(cause="timeout", model_request_index=2)
+    prepared = case.executor.record_failure(
+        first.run_id, "unknown_model_window", detail=detail
+    )
+    assert prepared == {
+        "status": "NEEDS_REVIEW",
+        "error": "unknown_model_window",
+        "error_detail": detail.model_dump(),
+    }
+    assert case.executor.finalize(first.run_id) == "NEEDS_REVIEW"
+    # Terminal runs ignore late failure writes and return their finalized prepared receipt.
+    assert case.executor.record_failure(first.run_id, "cancelled") == prepared
+
+    # Legacy _failure(run_id, code, db=..., *, detail=...) remains compatible.
+    second = await case.runtime.submit(
+        prompt="Fictional legacy alias",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="record-failure-2",
+        session_id="legacy-alias-session",
+    )
+    with case.store.transaction() as tx:
+        legacy_prepared = case.executor._failure(
+            second.run_id,
+            "model_context_length",
+            tx,
+            detail={"cause": "context_length", "http_status": 400},
+        )
+    assert legacy_prepared["status"] == "FAILED"
+    assert legacy_prepared["error"] == "model_context_length"
+    assert case.executor.finalize(second.run_id) == "FAILED"
+    final = await case.runtime.get(second)
+    assert final.status == Status.FAILED
+    assert final.error == "model_context_length"
+    assert final.error_detail.http_status == 400
+
+
+async def test_inline_scheduler_rejects_unknown_or_mismatched_handles(case):
+    scheduler, _ = inline_runtime(case)
+    bogus = Handle(run_id="nonexistent", job_sha256="b" * 64)
+    fake_blob = BlobRef(scope=case.store.scope, sha256="c" * 64, size=1)
+    for coro in (
+        scheduler.start(bogus, fake_blob),
+        scheduler.status(bogus),
+        scheduler.wait(bogus, timeout=1),
+        scheduler.cancel(bogus),
+    ):
+        with pytest.raises(RuntimeFault, match="^run_unavailable$"):
+            await coro
+    assert Executor is not None and Profile is not None and Checkpoint is not None

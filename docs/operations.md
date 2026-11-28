@@ -25,8 +25,14 @@ Pass a native model as `PydanticHarness(model=...)`. A synchronous trusted
 `model_factory=` can return a native model or `(async_closeable, model)` for
 each round. The host owns the lifetime of the directly supplied model and a
 bare factory result; the harness closes an explicitly transferred client after
-the round. A model must support the used tools and have a `model_name` equal to
-`Profile.model`. `Profile.model` is public binding metadata, not a selection
+the round. For OpenAI-compatible gateways whose routed model names need explicit
+capability overrides without mutating profile dictionaries in place, use
+`openai_compatible_profile(...)` or `openai_compatible_model(...)` from
+`foliorun.adapters.pydantic_ai`. When driving `Executor` inline inside a
+caller-owned Activity or coroutine rather than `DocumentWorkflow`, pair
+`InlineScheduler(executor)` with `RuntimeConfig(profile, scheduler)` or record
+pre-finalization failures through `executor.record_failure(...)`. A model must
+support the used tools and have a `model_name` equal to `Profile.model`. `Profile.model` is public binding metadata, not a selection
 string for SDK provider discovery. Native settings and credentials stay on the
 host; the journal fingerprints public binding metadata and request content,
 not the native settings/client/headers. Do not insert secrets into prompts,
