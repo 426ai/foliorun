@@ -147,7 +147,7 @@ class LocalTestScheduler:
 
                     run_id, job_ref = child["run_id"], BlobRef.model_validate(child["job_ref"])
             except Exception as e:
-                self.executor._failure(
+                self.executor.record_failure(
                     handle.run_id, getattr(e, "code", "unknown_execution_window")
                 )
             await self.hold.wait()

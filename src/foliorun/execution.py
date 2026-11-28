@@ -3,7 +3,10 @@
 import asyncio
 import logging
 import time
+from contextlib import suppress
+from contextvars import ContextVar
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 from .collection import Collector
 from .contracts import (
@@ -26,19 +29,44 @@ from .tools import Gateway
 from .vfs import MATERIALIZED, LazyFiles, validate_catalog
 
 logger = logging.getLogger(__name__)
+_INLINE_FENCE: ContextVar[tuple[str, str, int] | None] = ContextVar("_INLINE_FENCE", default=None)
+_ACTIVE_INLINE_TASKS: dict[tuple[object, str, str], asyncio.Task[str]] = {}
+_TASK_STATES: WeakKeyDictionary[asyncio.Task[str], str] = WeakKeyDictionary()
 
 
 class Executor:
     def __init__(self, *, store, bindings, sandbox, harness):
         self.store, self.bindings, self.sandbox, self.harness = store, bindings, sandbox, harness
 
-    def update_run(self, run_id, **values):
-        with self.store.transaction() as db:
-            old = self.store.get_record("run/" + run_id, db)
-            updated = {**old[1], **values}
-            if updated.get("result") and "cleanup" in values:
-                updated["result"] = {**updated["result"], "cleanup": values["cleanup"]}
-            self.store.cas("run/" + run_id, old[0], updated, db)
+    def _check_inline_fence(self, db, run_id, record=None):
+        fence_ctx = _INLINE_FENCE.get()
+        if fence_ctx is None:
+            return
+        if record is None:
+            rec = self.store.get_record("run/" + run_id, db)
+            record = rec[1] if rec else None
+        target_root = (record.get("attempt_of") if record else None) or run_id
+        if fence_ctx[0] != target_root:
+            return
+        root_rec = (
+            (None, record)
+            if target_root == run_id and record is not None
+            else self.store.get_record("run/" + fence_ctx[0], db)
+        )
+        inline_lease = (root_rec[1].get("inline_lease") if root_rec and root_rec[1] else None) or {}
+        if inline_lease.get("owner") != fence_ctx[1] or inline_lease.get("fence") != fence_ctx[2]:
+            raise RuntimeFault("publication_fenced")
+
+    def update_run(self, run_id, *, db=None, **values):
+        if db is None:
+            with self.store.transaction() as tx:
+                return self.update_run(run_id, db=tx, **values)
+        old = self.store.get_record("run/" + run_id, db)
+        self._check_inline_fence(db, run_id, old[1] if old else None)
+        updated = {**old[1], **values}
+        if updated.get("result") and "cleanup" in values:
+            updated["result"] = {**updated["result"], "cleanup": values["cleanup"]}
+        self.store.cas("run/" + run_id, old[0], updated, db)
 
     def cancel_fence(self, run_id):
         with self.store.transaction() as db:
@@ -61,10 +89,11 @@ class Executor:
     def _claim(self, run_id, job, profile):
         with self.store.transaction() as db:
             current = self.store.get_record("run/" + run_id, db)
+            self._check_inline_fence(db, run_id, current[1] if current else None)
             if current[1]["cancelled"]:
-                return self._failure(run_id, "cancelled", db=db)
+                return self.record_failure(run_id, "cancelled", db=db)
             if current[1].get("claimed"):
-                return self._failure(run_id, "unknown_execution_window", db=db)
+                return self.record_failure(run_id, "unknown_execution_window", db=db)
             sess = self.store.get_record("session/" + job.session_id, db)
             if sess[1]["active"] != run_id or sess[1]["revision"] != job.session_revision:
                 raise RuntimeFault("session_conflict")
@@ -90,10 +119,13 @@ class Executor:
         return None
 
     async def execute(self, run_id, job_ref):
-        record = self.store.get_record("run/" + run_id)[1]
+        rec = self.store.get_record("run/" + run_id)
+        if rec is None:
+            raise RuntimeFault("run_unavailable")
+        record = rec[1]
         if record["job_ref"] != job_ref.model_dump():
             raise RuntimeFault("job_mismatch")
-        if record["prepared"]:
+        if record["terminal"] or record["prepared"]:
             return record["prepared"]
         job = self.job(record)
         if job.scope != self.store.scope:
@@ -184,36 +216,36 @@ class Executor:
             error_detail = SafeError()
         finally:
             state = Collector(self.store).state(run_id)
-            if prepared is None:
-                if (
-                    state
-                    and state["seal_ref"]
-                    and self.store.get_record("run/" + run_id)[1].get("agent_finished")
-                    and error != "cancelled"
-                ):
-                    prepared = {
-                        "status": "RECOVERY_PENDING",
-                        "error": error or "collection_failed",
-                        "collection_ref": state["seal_ref"],
-                    }
-                    if error_detail is not None:
-                        prepared["error_detail"] = error_detail.model_dump()
-                    self.update_run(run_id, prepared=prepared)
-                else:
-                    prepared = self._failure(
-                        run_id, error or "unknown_execution_window", detail=error_detail
-                    )
-            self.update_run(run_id, quiescent=True)
-            if box:
-                keep = state and state["phase"] != "complete"
-                if keep:
-                    # Close the SDK transport, not the service resource. Its deadline is persisted.
-                    try:
-                        await box.close()
-                    except Exception:
-                        pass
-                else:
-                    await self._destroy(run_id, box)
+            try:
+                if prepared is None:
+                    if (
+                        state
+                        and state["seal_ref"]
+                        and self.store.get_record("run/" + run_id)[1].get("agent_finished")
+                        and error != "cancelled"
+                    ):
+                        prepared = {
+                            "status": "RECOVERY_PENDING",
+                            "error": error or "collection_failed",
+                            "collection_ref": state["seal_ref"],
+                        }
+                        if error_detail is not None:
+                            prepared["error_detail"] = error_detail.model_dump()
+                        self.update_run(run_id, prepared=prepared)
+                    else:
+                        prepared = self.record_failure(
+                            run_id, error or "unknown_execution_window", detail=error_detail
+                        )
+                self.update_run(run_id, quiescent=True)
+            finally:
+                if box:
+                    keep = state and state["phase"] != "complete"
+                    if keep:
+                        # Close the SDK transport, not the service resource; deadline is persisted.
+                        with suppress(Exception):
+                            await box.close()
+                    else:
+                        await self._destroy(run_id, box)
         return prepared
 
     def _prepare(self, run_id, artifacts):
@@ -279,13 +311,32 @@ class Executor:
         self.update_run(run_id, prepared=prepared)
         return prepared
 
+    def _record_sandbox_destroyed(self, run_id, sandbox_id):
+        if not sandbox_id:
+            return
+        with self.store.transaction() as db:
+            old = self.store.get_record("run/" + run_id, db)
+            if (
+                old is None
+                or old[1].get("released")
+                or old[1].get("sandbox_id") != sandbox_id
+                or old[1].get("cleanup") == "destroyed"
+            ):
+                return
+            updated = {**old[1], "cleanup": "destroyed"}
+            if updated.get("result"):
+                updated["result"] = {**updated["result"], "cleanup": "destroyed"}
+            self.store.cas("run/" + run_id, old[0], updated, db)
+
     async def _destroy(self, run_id, box):
         try:
             await asyncio.shield(box.destroy())
-            self.update_run(run_id, cleanup="destroyed")
         except Exception:
-            self.update_run(run_id, cleanup="pending")
+            with suppress(RuntimeFault):
+                self.update_run(run_id, cleanup="pending")
             logger.warning("foliorun_cleanup_pending", extra={"run_id": run_id})
+            return
+        self._record_sandbox_destroyed(run_id, box.id)
 
     async def recover_collection(self, run_id, expected_manifest_hash):
         """Bounded collector-only recovery, with durable per-item receipts and no model replay."""
@@ -300,10 +351,10 @@ class Executor:
         if not record.get("quiescent"):
             raise RuntimeFault("agent_not_quiescent")
         if record["cancelled"]:
-            self._failure(run_id, "cancelled")
+            self.record_failure(run_id, "cancelled")
             return self.finalize(run_id)
         if time.time() >= state["retain_until"] and state["phase"] != "complete":
-            self._failure(run_id, "output_source_lost")
+            self.record_failure(run_id, "output_source_lost")
             self.finalize(run_id)
             await self.cleanup(run_id, expired=True)
             return self.store.get_record("run/" + run_id)[1]["result"]
@@ -332,7 +383,7 @@ class Executor:
             return prepared
         except RuntimeFault as exc:
             if exc.code in {"output_source_lost", "source_ownership_mismatch"}:
-                self._failure(run_id, exc.code)
+                self.record_failure(run_id, exc.code)
                 self.finalize(run_id)
             raise
         finally:
@@ -396,12 +447,22 @@ class Executor:
             if not run.get("quiescent"):
                 continue
             if not run["terminal"]:
-                self._failure(run_id, "output_source_lost")
+                self.record_failure(run_id, "output_source_lost")
                 self.finalize(run_id)
             outcomes[run_id] = await self.cleanup(run_id, expired=True)
         return outcomes
 
-    def _failure(self, run_id, code, db=None, *, detail=None):
+    def record_failure(self, run_id, code, *, detail=None, db=None):
+        """Persist a safe pre-finalization failure receipt without exposing private methods."""
+        if not isinstance(code, str) or not code or any(ch.isspace() for ch in code):
+            raise RuntimeFault("invalid_failure_code")
+        if db is None:
+            with self.store.transaction() as tx:
+                return self.record_failure(run_id, code, detail=detail, db=tx)
+        old = self.store.get_record("run/" + run_id, db)
+        if old is None:
+            raise RuntimeFault("run_unavailable")
+        self._check_inline_fence(db, run_id, old[1])
         status = (
             "CANCELLED"
             if code == "cancelled"
@@ -419,16 +480,19 @@ class Executor:
         prepared = {"status": status, "error": code}
         if detail is not None:
             prepared["error_detail"] = SafeError.model_validate(detail).model_dump()
-        old = self.store.get_record("run/" + run_id, db)
         if old[1]["terminal"]:
             return old[1]["prepared"]
         self.store.cas("run/" + run_id, old[0], {**old[1], "prepared": prepared}, db)
         return prepared
 
+    def _failure(self, run_id, code, db=None, *, detail=None):
+        return self.record_failure(run_id, code, detail=detail, db=db)
+
     def reserve_fallback(self, run_id):
         """Explicit whole-round retry only for known native restore failure before any model I/O."""
         with self.store.transaction() as db:
             old = self.store.get_record("run/" + run_id, db)
+            self._check_inline_fence(db, run_id, old[1] if old else None)
             state = old[1]
             if state.get("next_attempt"):
                 child = self.store.get_record("run/" + state["next_attempt"], db)[1]
@@ -499,71 +563,475 @@ class Executor:
             )
             return {"run_id": handle.run_id, "job_ref": state["job_ref"]}
 
-    def finalize(self, run_id):
-        with self.store.transaction() as db:
-            rec = self.store.get_record("run/" + run_id, db)
-            record = rec[1]
-            if record["terminal"]:
-                return record["result"]["status"]
-            job = self.job(record)
-            prepared = record["prepared"] or {
-                "status": "NEEDS_REVIEW",
-                "error": "unknown_execution_window",
+    def finalize(self, run_id, *, db=None):
+        if db is None:
+            with self.store.transaction() as tx:
+                return self.finalize(run_id, db=tx)
+        rec = self.store.get_record("run/" + run_id, db)
+        self._check_inline_fence(db, run_id, rec[1] if rec else None)
+        record = rec[1]
+        if record["terminal"]:
+            return record["result"]["status"]
+        job = self.job(record)
+        prepared = record["prepared"] or {
+            "status": "NEEDS_REVIEW",
+            "error": "unknown_execution_window",
+        }
+        if prepared["status"] == "RECOVERY_PENDING" and not record["cancelled"]:
+            return "RECOVERY_PENDING"
+        if record["cancelled"]:
+            prepared = {"status": "CANCELLED", "error": "cancelled"}
+        sess = self.store.get_record("session/" + job.session_id, db)
+        state = sess[1]
+        lease = record.get("lease")
+        if state["active"] != run_id or state["revision"] != job.session_revision:
+            prepared = {"status": "FAILED", "error": "session_conflict"}
+        elif prepared["status"] == "SUCCEEDED" and (
+            not lease or lease["expires_at"] <= time.time() or lease["fence"] != state["fence"]
+        ):
+            prepared = {"status": "NEEDS_REVIEW", "error": "publication_fenced"}
+        result = RunResult(
+            handle=Handle.model_validate(record["handle"]),
+            cleanup=record["cleanup"],
+            expires_at=record["expires_at"],
+            attempt_of=record.get("attempt_of"),
+            **prepared,
+        )
+        if state["active"] == run_id:
+            next_state = {
+                **state,
+                "active": None,
+                "state": "review" if result.status == Status.NEEDS_REVIEW else "open",
             }
-            if prepared["status"] == "RECOVERY_PENDING" and not record["cancelled"]:
-                return "RECOVERY_PENDING"
-            if record["cancelled"]:
-                prepared = {"status": "CANCELLED", "error": "cancelled"}
-            sess = self.store.get_record("session/" + job.session_id, db)
-            state = sess[1]
-            lease = record.get("lease")
-            if state["active"] != run_id or state["revision"] != job.session_revision:
-                prepared = {"status": "FAILED", "error": "session_conflict"}
-            elif prepared["status"] == "SUCCEEDED" and (
-                not lease or lease["expires_at"] <= time.time() or lease["fence"] != state["fence"]
-            ):
-                prepared = {"status": "NEEDS_REVIEW", "error": "publication_fenced"}
-            result = RunResult(
-                handle=Handle.model_validate(record["handle"]),
-                cleanup=record["cleanup"],
-                expires_at=record["expires_at"],
-                attempt_of=record.get("attempt_of"),
-                **prepared,
-            )
-            if state["active"] == run_id:
-                next_state = {
-                    **state,
-                    "active": None,
-                    "state": "review" if result.status == Status.NEEDS_REVIEW else "open",
-                }
-                if result.status == Status.SUCCEEDED:
-                    next_state.update(
-                        revision=job.session_revision + 1,
-                        versions=[*state["versions"], result.session_version.model_dump()],
+            if result.status == Status.SUCCEEDED:
+                next_state.update(
+                    revision=job.session_revision + 1,
+                    versions=[*state["versions"], result.session_version.model_dump()],
+                )
+                for file in result.artifacts:
+                    key = "artifact/" + digest(canonical(file))
+                    old = self.store.get_record(key, db)
+                    self.store.cas(
+                        key,
+                        old[0] if old else 0,
+                        {
+                            "file": file.model_dump(),
+                            "expires_at": max(
+                                record["expires_at"], old[1]["expires_at"] if old else 0
+                            ),
+                        },
+                        db,
                     )
-                    for file in result.artifacts:
-                        key = "artifact/" + digest(canonical(file))
-                        old = self.store.get_record(key, db)
-                        self.store.cas(
-                            key,
-                            old[0] if old else 0,
-                            {
-                                "file": file.model_dump(),
-                                "expires_at": max(
-                                    record["expires_at"], old[1]["expires_at"] if old else 0
-                                ),
-                            },
-                            db,
-                        )
-                self.store.cas("session/" + job.session_id, sess[0], next_state, db)
-            self.store.cas(
-                "run/" + run_id,
-                rec[0],
-                {
-                    **record,
-                    "terminal": True,
-                    "result": result.model_dump(),
+            self.store.cas("session/" + job.session_id, sess[0], next_state, db)
+        self.store.cas(
+            "run/" + run_id,
+            rec[0],
+            {
+                **record,
+                "quiescent": bool(record.get("quiescent") or not record.get("claimed")),
+                "terminal": True,
+                "result": result.model_dump(),
+            },
+            db,
+        )
+        return result.status.value
+
+
+class InlineScheduler:
+    """In-process scheduler for hosts that drive Executor inside their own coroutine or activity."""
+
+    def __init__(
+        self,
+        executor: Executor,
+        *,
+        unhandled_error_code: str = "adapter_failed",
+        lease_seconds: float = 30.0,
+    ):
+        if (
+            not isinstance(unhandled_error_code, str)
+            or not unhandled_error_code
+            or any(ch.isspace() for ch in unhandled_error_code)
+        ):
+            raise RuntimeFault("invalid_failure_code")
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or lease_seconds <= 0
+        ):
+            raise RuntimeFault("invalid_lease_seconds")
+        self.executor = executor
+        self.unhandled_error_code = unhandled_error_code
+        self.lease_seconds = float(lease_seconds)
+        self._tasks: dict[str, asyncio.Task[str]] = {}
+        self._states: dict[str, str] = {}
+
+    def _task_key(self, run_id: str) -> tuple[object, str, str]:
+        repo = self.executor.store.repository
+        root = getattr(repo, "root", None)
+        identity = str(root) if root is not None else id(repo)
+        return (identity, self.executor.store.scope, run_id)
+
+    def _registered_task(self, run_id: str) -> asyncio.Task[str] | None:
+        key = self._task_key(run_id)
+        shared = _ACTIVE_INLINE_TASKS.get(key)
+        if shared is not None and (shared.done() or shared.get_loop().is_closed()):
+            _ACTIVE_INLINE_TASKS.pop(key, None)
+            shared = None
+        local = self._tasks.get(run_id)
+        if local is not None and (local.done() or local.get_loop().is_closed()):
+            self._tasks.pop(run_id, None)
+            self._states.pop(run_id, None)
+            local = None
+        if shared is not None:
+            return shared
+        return local
+
+    def _live_task(self, run_id: str) -> asyncio.Task[str] | None:
+        task = self._registered_task(run_id)
+        if task is None or not task.get_loop().is_running():
+            return None
+        return task
+
+    def _same_loop_task(self, run_id: str) -> asyncio.Task[str] | None:
+        task = self._live_task(run_id)
+        if task is None:
+            return None
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        return task if task.get_loop() is current_loop else None
+
+    @staticmethod
+    def _lease_active(root_state: dict, now: float | None = None) -> bool:
+        lease = root_state.get("inline_lease")
+        if not isinstance(lease, dict):
+            return False
+        return float(lease.get("expires_at", 0)) > (time.time() if now is None else now)
+
+    def _owns_lease(self, root_run_id: str, owner: str, fence: int) -> bool:
+        rec = self.executor.store.get_record("run/" + root_run_id)
+        if rec is None:
+            return False
+        lease = rec[1].get("inline_lease") or {}
+        return lease.get("owner") == owner and lease.get("fence") == fence
+
+    def _resolve_in_tx(self, handle: Handle, db) -> tuple[int, dict, str, dict]:
+        rec = self.executor.store.get_record("run/" + handle.run_id, db)
+        if rec is None or rec[1]["handle"] != handle.model_dump():
+            raise RuntimeFault("run_unavailable")
+        version, root_state = rec
+        active_run_id, active_state = handle.run_id, root_state
+        while active_state.get("next_attempt"):
+            active_run_id = active_state["next_attempt"]
+            child = self.executor.store.get_record("run/" + active_run_id, db)
+            if child is None:
+                raise RuntimeFault("run_unavailable")
+            active_state = child[1]
+        return version, root_state, active_run_id, active_state
+
+    def _reconcile_expired_claim_in_tx(
+        self,
+        handle: Handle,
+        db,
+        *,
+        force_cancelled: bool = False,
+    ) -> bool:
+        version, root_state, active_run_id, active_state = self._resolve_in_tx(handle, db)
+        if active_state["terminal"]:
+            return True
+        if self._is_settled(active_state) and not (force_cancelled and active_state["cancelled"]):
+            return True
+        if self._lease_active(root_state):
+            return False
+        prior = root_state.get("inline_lease") or {}
+        next_fence = int(prior.get("fence", 0)) + 1
+        self.executor.store.cas(
+            "run/" + handle.run_id,
+            version,
+            {
+                **root_state,
+                "inline_lease": {
+                    "owner": uuid4().hex,
+                    "fence": next_fence,
+                    "expires_at": 0.0,
                 },
+            },
+            db,
+        )
+        # Re-read active_state in case handle.run_id == active_run_id was just updated above.
+        active_rec = self.executor.store.get_record("run/" + active_run_id, db)
+        active_state = active_rec[1]
+        if force_cancelled or active_state["cancelled"]:
+            self.executor.update_run(active_run_id, db=db, quiescent=True)
+            self.executor.record_failure(active_run_id, "cancelled", db=db)
+            self.executor.finalize(active_run_id, db=db)
+            return True
+        if active_state.get("prepared") is not None:
+            self.executor.update_run(active_run_id, db=db, quiescent=True)
+            if active_state["prepared"].get("status") != "RECOVERY_PENDING":
+                self.executor.finalize(active_run_id, db=db)
+            return True
+        col_rec = self.executor.store.get_record("collection/" + active_run_id, db)
+        col = col_rec[1] if col_rec is not None else None
+        if col and col.get("seal_ref") and active_state.get("agent_finished"):
+            self.executor.update_run(
+                active_run_id,
+                db=db,
+                prepared={
+                    "status": "RECOVERY_PENDING",
+                    "error": "collection_failed",
+                    "collection_ref": col["seal_ref"],
+                },
+                quiescent=True,
+            )
+            return True
+        self.executor.update_run(active_run_id, db=db, quiescent=True)
+        self.executor.record_failure(active_run_id, "unknown_execution_window", db=db)
+        self.executor.finalize(active_run_id, db=db)
+        return True
+
+    def _resolved_attempt(self, handle: Handle) -> tuple[str, dict]:
+        record = self.executor.store.get_record("run/" + handle.run_id)
+        if record is None or record[1]["handle"] != handle.model_dump():
+            raise RuntimeFault("run_unavailable")
+        run_id, state = handle.run_id, record[1]
+        while state.get("next_attempt"):
+            run_id = state["next_attempt"]
+            child = self.executor.store.get_record("run/" + run_id)
+            if child is None:
+                raise RuntimeFault("run_unavailable")
+            state = child[1]
+        return run_id, state
+
+    def _resolved_record(self, handle: Handle) -> dict:
+        return self._resolved_attempt(handle)[1]
+
+    @staticmethod
+    def _is_settled(state: dict) -> bool:
+        return bool(state["terminal"]) or (
+            (state.get("prepared") or {}).get("status") == "RECOVERY_PENDING"
+        )
+
+    async def start(self, handle: Handle, job_ref: BlobRef) -> None:
+        if self._live_task(handle.run_id) is not None:
+            return
+        owner = uuid4().hex
+        fence = 0
+        with self.executor.store.transaction() as db:
+            version, root_state, _, active_state = self._resolve_in_tx(handle, db)
+            if self._is_settled(active_state) or self._lease_active(root_state):
+                return
+            if active_state.get("claimed"):
+                self._reconcile_expired_claim_in_tx(handle, db)
+                return
+            prior = root_state.get("inline_lease") or {}
+            fence = int(prior.get("fence", 0)) + 1
+            lease = {
+                "owner": owner,
+                "fence": fence,
+                "expires_at": time.time() + self.lease_seconds,
+            }
+            self.executor.store.cas(
+                "run/" + handle.run_id,
+                version,
+                {**root_state, "inline_lease": lease},
                 db,
             )
-            return result.status.value
+        self._states[handle.run_id] = Status.QUEUED.value
+        task = asyncio.create_task(self._execute(handle.run_id, job_ref, owner=owner, fence=fence))
+        if task.done():
+            self._states.pop(handle.run_id, None)
+            return
+        _TASK_STATES.setdefault(task, Status.QUEUED.value)
+        self._tasks[handle.run_id] = task
+        _ACTIVE_INLINE_TASKS[self._task_key(handle.run_id)] = task
+
+    async def _renew_lease(self, root_run_id: str, owner: str, fence: int) -> None:
+        interval = min(self.lease_seconds / 3.0, 5.0)
+        while True:
+            await asyncio.sleep(interval)
+            with self.executor.store.transaction() as db:
+                rec = self.executor.store.get_record("run/" + root_run_id, db)
+                if rec is None:
+                    return
+                lease = rec[1].get("inline_lease") or {}
+                if lease.get("owner") != owner or lease.get("fence") != fence:
+                    return
+                active_state = rec[1]
+                while active_state.get("next_attempt"):
+                    child = self.executor.store.get_record(
+                        "run/" + active_state["next_attempt"], db
+                    )
+                    if child is None:
+                        return
+                    active_state = child[1]
+                if self._is_settled(active_state):
+                    return
+                self.executor.store.cas(
+                    "run/" + root_run_id,
+                    rec[0],
+                    {
+                        **rec[1],
+                        "inline_lease": {**lease, "expires_at": time.time() + self.lease_seconds},
+                    },
+                    db,
+                )
+
+    async def _execute(self, root_run_id: str, job_ref: BlobRef, *, owner: str, fence: int) -> str:
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            _TASK_STATES[current_task] = Status.RUNNING.value
+        self._states[root_run_id] = Status.RUNNING.value
+        run_id, current_ref = root_run_id, job_ref
+        fence_token = _INLINE_FENCE.set((root_run_id, owner, fence))
+        renewer = asyncio.create_task(self._renew_lease(root_run_id, owner, fence))
+        key = self._task_key(root_run_id)
+        try:
+            for _ in range(6):
+                try:
+                    await self.executor.execute(run_id, current_ref)
+                    child = self.executor.reserve_fallback(run_id)
+                except RuntimeFault as exc:
+                    if not self._owns_lease(root_run_id, owner, fence):
+                        return Status.FAILED.value
+                    try:
+                        self.executor.record_failure(run_id, exc.code, detail=exc.detail)
+                    except RuntimeFault:
+                        if not self._owns_lease(root_run_id, owner, fence):
+                            return Status.FAILED.value
+                        raise
+                    break
+                except asyncio.CancelledError:
+                    if not self._owns_lease(root_run_id, owner, fence):
+                        return Status.CANCELLED.value
+                    current = self.executor.store.get_record("run/" + run_id)
+                    if current is not None and not current[1]["terminal"]:
+                        code = (
+                            "cancelled" if current[1]["cancelled"] else "unknown_execution_window"
+                        )
+                        with suppress(RuntimeFault):
+                            self.executor.record_failure(run_id, code)
+                    break
+                except Exception:
+                    if not self._owns_lease(root_run_id, owner, fence):
+                        return Status.NEEDS_REVIEW.value
+                    with suppress(RuntimeFault):
+                        self.executor.record_failure(run_id, self.unhandled_error_code)
+                    break
+                if child is None:
+                    break
+                run_id = child["run_id"]
+                current_ref = BlobRef.model_validate(child["job_ref"])
+            if not self._owns_lease(root_run_id, owner, fence):
+                return Status.FAILED.value
+            if current_task is not None:
+                _TASK_STATES[current_task] = Status.COLLECTING.value
+            self._states[root_run_id] = Status.COLLECTING.value
+            try:
+                terminal = self.executor.finalize(run_id)
+            except RuntimeFault:
+                if not self._owns_lease(root_run_id, owner, fence):
+                    return Status.FAILED.value
+                raise
+            if current_task is not None:
+                _TASK_STATES[current_task] = terminal
+            self._states[root_run_id] = terminal
+            return terminal
+        finally:
+            renewer.cancel()
+            with suppress(asyncio.CancelledError):
+                await renewer
+            _INLINE_FENCE.reset(fence_token)
+            if current_task is not None:
+                _TASK_STATES.pop(current_task, None)
+            if self._tasks.get(root_run_id) is current_task:
+                self._tasks.pop(root_run_id, None)
+                self._states.pop(root_run_id, None)
+            if _ACTIVE_INLINE_TASKS.get(key) is current_task:
+                _ACTIVE_INLINE_TASKS.pop(key, None)
+
+    async def status(self, handle: Handle) -> str:
+        state = self._resolved_record(handle)
+        if state["terminal"]:
+            return state["result"]["status"]
+        if (state.get("prepared") or {}).get("status") == "RECOVERY_PENDING":
+            return Status.RECOVERY_PENDING.value
+        live = self._live_task(handle.run_id)
+        if live is not None:
+            task_state = _TASK_STATES.get(live)
+            if task_state is not None:
+                return task_state
+        return Status.RUNNING.value if state.get("claimed") else Status.QUEUED.value
+
+    async def wait(self, handle: Handle, timeout: float | None = None) -> None:
+        task = self._same_loop_task(handle.run_id)
+        if task is not None:
+            await asyncio.wait_for(asyncio.shield(task), timeout)
+            return
+        root = self.executor.store.get_record("run/" + handle.run_id)
+        if root is None or root[1]["handle"] != handle.model_dump():
+            raise RuntimeFault("run_unavailable")
+        _, state = self._resolved_attempt(handle)
+        if self._is_settled(state):
+            return
+        if not state.get("claimed") and not root[1].get("inline_lease"):
+            raise RuntimeFault("run_unavailable")
+        async with asyncio.timeout(timeout):
+            while True:
+                _, state = self._resolved_attempt(handle)
+                if self._is_settled(state):
+                    return
+                if self._live_task(handle.run_id) is None:
+                    with self.executor.store.transaction() as db:
+                        _, root_state, _, active_state = self._resolve_in_tx(handle, db)
+                        if self._is_settled(active_state):
+                            return
+                        if not self._lease_active(root_state):
+                            if active_state.get("claimed"):
+                                self._reconcile_expired_claim_in_tx(handle, db)
+                                return
+                            raise RuntimeFault("run_unavailable")
+                await asyncio.sleep(0.02)
+
+    async def cancel(self, handle: Handle) -> bool:
+        self._resolved_record(handle)
+        changed = self.executor.cancel_fence(handle.run_id)
+        key = self._task_key(handle.run_id)
+        local_task = self._same_loop_task(handle.run_id)
+        reg_task = self._registered_task(handle.run_id)
+        stale_local = self._tasks.get(handle.run_id)
+        if stale_local is not None and stale_local is not reg_task:
+            stale_loop = stale_local.get_loop()
+            if not stale_local.done() and not stale_loop.is_closed():
+                with suppress(RuntimeError):
+                    stale_loop.call_soon_threadsafe(stale_local.cancel)
+            self._tasks.pop(handle.run_id, None)
+            self._states.pop(handle.run_id, None)
+        if local_task is not None:
+            if not local_task.done() and _TASK_STATES.get(local_task) != Status.QUEUED.value:
+                local_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await local_task
+            _TASK_STATES.pop(local_task, None)
+            if self._tasks.get(handle.run_id) is local_task:
+                self._tasks.pop(handle.run_id, None)
+                self._states.pop(handle.run_id, None)
+            if _ACTIVE_INLINE_TASKS.get(key) is local_task:
+                _ACTIVE_INLINE_TASKS.pop(key, None)
+        elif reg_task is not None:
+            loop = reg_task.get_loop()
+            if not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(reg_task.cancel)
+                while loop.is_running() and not reg_task.done():
+                    await asyncio.sleep(0.01)
+        with self.executor.store.transaction() as db:
+            _, root_state, active_run_id, active_state = self._resolve_in_tx(handle, db)
+            if not active_state["terminal"] and active_state["cancelled"]:
+                if self._live_task(handle.run_id) is None and not self._lease_active(root_state):
+                    self._reconcile_expired_claim_in_tx(handle, db, force_cancelled=True)
+                elif active_state.get("quiescent") or not active_state.get("claimed"):
+                    self.executor.record_failure(active_run_id, "cancelled", db=db)
+                    self.executor.finalize(active_run_id, db=db)
+        return changed

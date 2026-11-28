@@ -13,6 +13,7 @@ from .contracts import (
     SafeError,
     Status,
 )
+from .execution import Executor, InlineScheduler
 from .runtime import Runtime, RuntimeConfig, WaitTimeout, WorkerBindings
 from .store import (
     BlobStore,
@@ -30,10 +31,12 @@ __version__ = VERSION
 __all__ = [
     "BlobRef",
     "BlobStore",
+    "Executor",
     "FallbackPolicy",
     "FileRef",
     "FilesFS",
     "Handle",
+    "InlineScheduler",
     "Limits",
     "LocalArtifactStore",
     "LocalFSBlobStore",
