@@ -998,3 +998,35 @@ async def test_stopped_unclosed_event_loop_reconciles_wait_and_cancel_after_leas
         t_close.start()
         t_close.join(timeout=5)
         assert cleanup_err == []
+
+
+async def test_eager_task_factory_cancels_running_model_and_destroys_sandbox(case):
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        entered = asyncio.Event()
+
+        async def blocked_model_run(prompt, gateway, checkpoint):
+            entered.set()
+            await asyncio.Event().wait()
+
+        case.harness.run = blocked_model_run
+        scheduler, runtime = inline_runtime(case)
+        handle = await runtime.submit(
+            prompt="Eager task factory cancel",
+            vfs=case.vfs,
+            tools=case.tools,
+            idempotency_key="eager-factory-cancel-1",
+            session_id="eager-factory-session",
+        )
+        # With eager_task_factory, _execute reached blocked_model_run before submit() returned!
+        assert entered.is_set()
+        assert await asyncio.wait_for(runtime.cancel(handle), timeout=1.0) is True
+        res = await runtime.get(handle)
+        assert res.status == Status.CANCELLED
+        assert res.cleanup == "destroyed"
+        assert case.provider.boxes[-1].destroyed is True
+        assert scheduler._tasks == {} and scheduler._states == {}
+    finally:
+        loop.set_task_factory(previous_factory)

@@ -840,7 +840,10 @@ class InlineScheduler:
             )
         self._states[handle.run_id] = Status.QUEUED.value
         task = asyncio.create_task(self._execute(handle.run_id, job_ref, owner=owner, fence=fence))
-        _TASK_STATES[task] = Status.QUEUED.value
+        if task.done():
+            self._states.pop(handle.run_id, None)
+            return
+        _TASK_STATES.setdefault(task, Status.QUEUED.value)
         self._tasks[handle.run_id] = task
         _ACTIVE_INLINE_TASKS[self._task_key(handle.run_id)] = task
 
