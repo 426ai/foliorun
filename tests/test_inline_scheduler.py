@@ -785,3 +785,105 @@ async def test_cross_event_loop_wait_and_cancel_use_safe_cross_loop_paths(case):
         await asyncio.sleep(0.01)
     t2.join(timeout=5)
     assert cancel_outcomes == [(True, Status.CANCELLED)]
+
+
+async def test_stopped_unclosed_event_loop_reconciles_wait_and_cancel_after_lease_expiry(case):
+    import threading
+
+    # Run a manual loop on a helper thread that stops WITHOUT closing after claiming the run.
+    def start_and_stop_unclosed_loop(idempotency_key: str, session_id: str):
+        holder = {}
+
+        def runner():
+            loop = asyncio.new_event_loop()
+            holder["loop"] = loop
+            entered = asyncio.Event()
+            gate = asyncio.Event()
+            holder["gate"] = gate
+
+            async def paused_run(prompt, gateway, checkpoint):
+                entered.set()
+                await gate.wait()
+                await gateway.invoke("submit_result", {"files": ["/output/synthetic.bin"]}, "s-1")
+                return b'[{"synthetic_checkpoint":true}]'
+
+            case.harness.run = paused_run
+            sched = InlineScheduler(case.executor, lease_seconds=0.05)
+            rt = Runtime(
+                config=RuntimeConfig(case.profile, sched),
+                bindings=case.bindings,
+                store=case.store,
+            )
+
+            async def submit_and_claim():
+                h = await rt.submit(
+                    prompt="Stopped loop run",
+                    vfs=case.vfs,
+                    tools=case.tools,
+                    idempotency_key=idempotency_key,
+                    session_id=session_id,
+                )
+                await entered.wait()
+                return h, sched._tasks[h.run_id]
+
+            holder["handle"], holder["task"] = loop.run_until_complete(submit_and_claim())
+            # Deliberately do NOT close loop; leave task pending on stopped loop!
+
+        t = threading.Thread(target=runner)
+        t.start()
+        t.join(timeout=5)
+        return holder
+
+    # 1) Unbounded wait() from an active loop reconciles once the stopped loop's lease expires,
+    #    and later resuming the stopped loop is fenced from overwriting the reconciled state.
+    h1 = start_and_stop_unclosed_loop("stopped-loop-wait", "stopped-loop-wait-session")
+    try:
+        assert not h1["loop"].is_running() and not h1["loop"].is_closed()
+        assert not h1["task"].done()
+        observer = Runtime(
+            config=RuntimeConfig(case.profile, InlineScheduler(case.executor, lease_seconds=0.05)),
+            bindings=case.bindings,
+            store=case.store,
+        )
+        # Note: timeout=None verifies unbounded wait() does not hang when the owner loop stopped.
+        reconciled = await asyncio.wait_for(observer.wait(h1["handle"]), timeout=5)
+        assert reconciled.status == Status.NEEDS_REVIEW
+        assert reconciled.error == "unknown_execution_window"
+
+        # Resume the stopped loop and verify fencing prevents overwriting NEEDS_REVIEW.
+        def resume_loop():
+            h1["loop"].call_soon_threadsafe(h1["gate"].set)
+            h1["loop"].run_until_complete(h1["task"])
+
+        rt_resume = threading.Thread(target=resume_loop)
+        rt_resume.start()
+        rt_resume.join(timeout=5)
+        after_resume = await observer.get(h1["handle"])
+        assert after_resume.status == Status.NEEDS_REVIEW
+        assert after_resume.error == "unknown_execution_window"
+    finally:
+        h1["loop"].close()
+
+    # 2) cancel() from an active loop reconciles a stopped-loop claimed run once its lease expires.
+    h2 = start_and_stop_unclosed_loop("stopped-loop-cancel", "stopped-loop-cancel-session")
+    try:
+        await asyncio.sleep(0.08)
+        observer2 = Runtime(
+            config=RuntimeConfig(case.profile, InlineScheduler(case.executor, lease_seconds=0.05)),
+            bindings=case.bindings,
+            store=case.store,
+        )
+        assert await observer2.cancel(h2["handle"]) is True
+        cancelled = await observer2.get(h2["handle"])
+        assert cancelled.status == Status.CANCELLED
+        assert observer2.sessions.get("stopped-loop-cancel-session")["state"] == "open"
+
+        def drain_cancelled():
+            assert h2["loop"].run_until_complete(h2["task"]) == "CANCELLED"
+
+        t_drain = threading.Thread(target=drain_cancelled)
+        t_drain.start()
+        t_drain.join(timeout=5)
+        assert (await observer2.get(h2["handle"])).status == Status.CANCELLED
+    finally:
+        h2["loop"].close()

@@ -653,7 +653,7 @@ class InlineScheduler:
         identity = str(root) if root is not None else id(repo)
         return (identity, self.executor.store.scope, run_id)
 
-    def _live_task(self, run_id: str) -> asyncio.Task[str] | None:
+    def _registered_task(self, run_id: str) -> asyncio.Task[str] | None:
         key = self._task_key(run_id)
         task = self._tasks.get(run_id) or _ACTIVE_INLINE_TASKS.get(key)
         if task is None or task.done() or task.get_loop().is_closed():
@@ -661,6 +661,12 @@ class InlineScheduler:
                 self._tasks.pop(run_id, None)
             if _ACTIVE_INLINE_TASKS.get(key) is task:
                 _ACTIVE_INLINE_TASKS.pop(key, None)
+            return None
+        return task
+
+    def _live_task(self, run_id: str) -> asyncio.Task[str] | None:
+        task = self._registered_task(run_id)
+        if task is None or not task.get_loop().is_running():
             return None
         return task
 
@@ -957,7 +963,7 @@ class InlineScheduler:
         changed = self.executor.cancel_fence(handle.run_id)
         key = self._task_key(handle.run_id)
         local_task = self._same_loop_task(handle.run_id)
-        any_task = self._live_task(handle.run_id)
+        reg_task = self._registered_task(handle.run_id)
         if local_task is not None:
             if not local_task.done() and self._states.get(handle.run_id) != Status.QUEUED.value:
                 local_task.cancel()
@@ -968,12 +974,12 @@ class InlineScheduler:
             if _ACTIVE_INLINE_TASKS.get(key) is local_task:
                 _ACTIVE_INLINE_TASKS.pop(key, None)
             self._states.pop(handle.run_id, None)
-        elif any_task is not None:
-            loop = any_task.get_loop()
+        elif reg_task is not None:
+            loop = reg_task.get_loop()
             if not loop.is_closed():
                 with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(any_task.cancel)
-                while loop.is_running() and not any_task.done():
+                    loop.call_soon_threadsafe(reg_task.cancel)
+                while loop.is_running() and not reg_task.done():
                     await asyncio.sleep(0.01)
         with self.executor.store.transaction() as db:
             _, root_state, active_run_id, active_state = self._resolve_in_tx(handle, db)
