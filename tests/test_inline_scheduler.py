@@ -57,12 +57,15 @@ async def test_inline_scheduler_runs_round_and_handles_idempotent_submit(case, t
     await entered.wait()
     # In-flight polling and idempotent re-submission must not start a duplicate task.
     assert (await runtime.get(handle)).status == Status.RUNNING
-    assert await runtime.submit(
-        prompt="Fictional inline request",
-        vfs=case.vfs,
-        tools=case.tools,
-        idempotency_key="inline-idempotent",
-    ) == handle
+    assert (
+        await runtime.submit(
+            prompt="Fictional inline request",
+            vfs=case.vfs,
+            tools=case.tools,
+            idempotency_key="inline-idempotent",
+        )
+        == handle
+    )
     with pytest.raises(WaitTimeout) as timeout_err:
         await runtime.wait(handle, timeout=0.01)
     assert timeout_err.value.handle == handle
@@ -75,12 +78,15 @@ async def test_inline_scheduler_runs_round_and_handles_idempotent_submit(case, t
     assert scheduler._tasks == {} and scheduler._states == {}
 
     # Post-completion idempotent submit and wait remain safe no-ops.
-    assert await runtime.submit(
-        prompt="Fictional inline request",
-        vfs=case.vfs,
-        tools=case.tools,
-        idempotency_key="inline-idempotent",
-    ) == handle
+    assert (
+        await runtime.submit(
+            prompt="Fictional inline request",
+            vfs=case.vfs,
+            tools=case.tools,
+            idempotency_key="inline-idempotent",
+        )
+        == handle
+    )
     assert (await runtime.wait(handle, timeout=1)).status == Status.SUCCEEDED
     out = tmp_path / "downloaded.bin"
     await runtime.artifacts.download_to(result.artifacts[0], out, expires_at=result.expires_at)
@@ -288,9 +294,7 @@ async def test_executor_record_failure_public_contract_and_legacy_alias(case):
         idempotency_key="record-failure-1",
     )
     detail = SafeError(cause="timeout", model_request_index=2)
-    prepared = case.executor.record_failure(
-        first.run_id, "unknown_model_window", detail=detail
-    )
+    prepared = case.executor.record_failure(first.run_id, "unknown_model_window", detail=detail)
     assert prepared == {
         "status": "NEEDS_REVIEW",
         "error": "unknown_model_window",
@@ -559,5 +563,225 @@ async def test_expired_inline_lease_takes_over_unclaimed_and_reconciles_claimed(
     try:
         with pytest.raises(RuntimeFault, match="^publication_fenced$"):
             await case.executor.execute(fenced_handle.run_id, job_ref)
+        with pytest.raises(RuntimeFault, match="^publication_fenced$"):
+            case.executor.record_failure(fenced_handle.run_id, "adapter_failed")
+        with pytest.raises(RuntimeFault, match="^publication_fenced$"):
+            case.executor.finalize(fenced_handle.run_id)
     finally:
         _INLINE_FENCE.reset(token)
+
+
+async def test_fallback_attempt_keeps_renewing_inline_lease_across_periods(case):
+    from foliorun.execution import _ACTIVE_INLINE_TASKS
+
+    case.profile = case.profile.model_copy(update={"fallback": FallbackPolicy(max_attempts=1)})
+    case.bindings.install_profile(case.profile)
+    scheduler_a = InlineScheduler(case.executor, lease_seconds=0.06)
+    runtime_a = Runtime(
+        config=RuntimeConfig(case.profile, scheduler_a),
+        bindings=case.bindings,
+        store=case.store,
+    )
+    first = await runtime_a.run(
+        prompt="Round one",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="lease-fb-r1",
+        session_id="lease-fb-session",
+    )
+    assert first.status == Status.SUCCEEDED
+
+    restores = []
+
+    def fail_first_restore(body):
+        restores.append(1)
+        if len(restores) == 1:
+            raise ValueError("corrupt checkpoint")
+        return body
+
+    async def slow_fallback_run(prompt, gateway, checkpoint):
+        # Sleep across >2 lease periods while running the fallback child attempt.
+        await asyncio.sleep(0.16)
+        await gateway.invoke("submit_result", {"files": ["/output/synthetic.bin"]}, "submit-1")
+        return b'[{"synthetic_checkpoint":true}]'
+
+    case.harness.restore = fail_first_restore
+    case.harness.run = slow_fallback_run
+    handle = await runtime_a.submit(
+        prompt="Round two slow fallback",
+        vfs=MemoryFS({}),
+        tools=case.tools,
+        idempotency_key="lease-fb-r2",
+        session_id="lease-fb-session",
+        session_revision=1,
+    )
+    await asyncio.sleep(0.03)
+    # Simulate an external process observer with no shared in-process task map.
+    saved = dict(_ACTIVE_INLINE_TASKS)
+    _ACTIVE_INLINE_TASKS.clear()
+    try:
+        observer = Runtime(
+            config=RuntimeConfig(case.profile, InlineScheduler(case.executor, lease_seconds=0.06)),
+            bindings=case.bindings,
+            store=case.store,
+        )
+        observed = await observer.wait(handle, timeout=5)
+    finally:
+        _ACTIVE_INLINE_TASKS.update(saved)
+    assert observed.status == Status.SUCCEEDED
+    assert (await runtime_a.wait(handle, timeout=5)).status == Status.SUCCEEDED
+
+
+async def test_expired_claim_preserves_persisted_prepared_and_allows_cancelled_release(case):
+    async def crash_with_prepared_failure(handle, job_ref):
+        rec = case.store.get_record("run/" + handle.run_id)
+        case.store.cas(
+            "run/" + handle.run_id,
+            rec[0],
+            {
+                **rec[1],
+                "claimed": True,
+                "lease": {"owner": "dead-exec", "fence": 1, "expires_at": 9999999999.0},
+                "inline_lease": {"owner": "dead-worker", "fence": 1, "expires_at": 0.0},
+                "prepared": {"status": "FAILED", "error": "result_not_submitted"},
+            },
+        )
+
+    case.scheduler.start = crash_with_prepared_failure
+    prepared_handle = await case.runtime.submit(
+        prompt="Prepared failure before crash",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="prepared-crash-1",
+        session_id="prepared-crash-session",
+    )
+    _, recovery_runtime = inline_runtime(case)
+    recovered = await recovery_runtime.run(
+        prompt="Prepared failure before crash",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="prepared-crash-1",
+        session_id="prepared-crash-session",
+    )
+    # Must preserve FAILED/result_not_submitted and reopen session, not overwrite to NEEDS_REVIEW!
+    assert recovered.handle == prepared_handle
+    assert recovered.status == Status.FAILED
+    assert recovered.error == "result_not_submitted"
+    assert recovery_runtime.sessions.get("prepared-crash-session")["state"] == "open"
+
+    # Claimed-before-sandbox abandoned run cancelled after lease expiry becomes
+    # quiescent and releasable after retention.
+    async def crash_claimed_no_sandbox(handle, job_ref):
+        rec = case.store.get_record("run/" + handle.run_id)
+        case.store.cas(
+            "run/" + handle.run_id,
+            rec[0],
+            {
+                **rec[1],
+                "claimed": True,
+                "lease": {"owner": "dead-exec-2", "fence": 1, "expires_at": 0.0},
+                "inline_lease": {"owner": "dead-worker-2", "fence": 1, "expires_at": 0.0},
+            },
+        )
+
+    case.scheduler.start = crash_claimed_no_sandbox
+    abandoned = await case.runtime.submit(
+        prompt="Abandoned claimed run",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="abandoned-cancel-1",
+        session_id="abandoned-cancel-session",
+    )
+    assert await recovery_runtime.cancel(abandoned) is True
+    cancelled = await recovery_runtime.get(abandoned)
+    assert cancelled.status == Status.CANCELLED
+    assert recovery_runtime.sessions.get("abandoned-cancel-session")["state"] == "open"
+    case.executor.update_run(abandoned.run_id, expires_at=0)
+    case.store.release_run(abandoned.run_id)
+    assert case.store.get_record("run/" + abandoned.run_id)[1]["released"] is True
+
+
+async def test_cross_event_loop_wait_and_cancel_use_safe_cross_loop_paths(case):
+    import threading
+
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def blocked_run(prompt, gateway, checkpoint):
+        entered.set()
+        await gate.wait()
+        await gateway.invoke("submit_result", {"files": ["/output/synthetic.bin"]}, "submit-1")
+        return b'[{"synthetic_checkpoint":true}]'
+
+    case.harness.run = blocked_run
+    _, runtime_main = inline_runtime(case)
+
+    # 1) Cross-loop wait succeeds via store polling without cross-loop Task await errors.
+    handle1 = await runtime_main.submit(
+        prompt="Cross-loop wait run",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="cross-loop-wait",
+        session_id="cross-loop-wait-session",
+    )
+    await entered.wait()
+    thread_outcomes = []
+
+    def observer_thread():
+        async def run_observer():
+            _, rt_thread = inline_runtime(case)
+            dup = await rt_thread.submit(
+                prompt="Cross-loop wait run",
+                vfs=case.vfs,
+                tools=case.tools,
+                idempotency_key="cross-loop-wait",
+                session_id="cross-loop-wait-session",
+            )
+            res = await rt_thread.wait(dup, timeout=5)
+            thread_outcomes.append(res.status)
+
+        asyncio.run(run_observer())
+
+    t = threading.Thread(target=observer_thread)
+    t.start()
+    await asyncio.sleep(0.05)
+    gate.set()
+    while t.is_alive():
+        await asyncio.sleep(0.01)
+    t.join(timeout=5)
+    assert thread_outcomes == [Status.SUCCEEDED]
+    assert (await runtime_main.wait(handle1, timeout=5)).status == Status.SUCCEEDED
+
+    # 2) Cross-loop cancel dispatches via call_soon_threadsafe without cross-loop await error.
+    entered2 = asyncio.Event()
+
+    async def forever_run(prompt, gateway, checkpoint):
+        entered2.set()
+        await asyncio.Event().wait()
+
+    case.harness.run = forever_run
+    handle2 = await runtime_main.submit(
+        prompt="Cross-loop cancel run",
+        vfs=case.vfs,
+        tools=case.tools,
+        idempotency_key="cross-loop-cancel",
+        session_id="cross-loop-cancel-session",
+    )
+    await entered2.wait()
+    cancel_outcomes = []
+
+    def canceller_thread():
+        async def run_canceller():
+            _, rt_thread = inline_runtime(case)
+            changed = await rt_thread.cancel(handle2)
+            res = await rt_thread.wait(handle2, timeout=5)
+            cancel_outcomes.append((changed, res.status))
+
+        asyncio.run(run_canceller())
+
+    t2 = threading.Thread(target=canceller_thread)
+    t2.start()
+    while t2.is_alive():
+        await asyncio.sleep(0.01)
+    t2.join(timeout=5)
+    assert cancel_outcomes == [(True, Status.CANCELLED)]
