@@ -184,6 +184,7 @@ class Executor:
                 await box.prepare(files, self.store, profile)
                 lazy = LazyFiles(self.store, self.bindings, files, job.limits)
                 gateway = Gateway(self.store, run_id, job, profile, registry, box, files, lazy=lazy)
+                lazy.check = gateway.check
                 gateway.check()
                 checkpoint_bytes = await self.harness.run(
                     self.store.read(job.prompt_ref).decode(), gateway, checkpoint

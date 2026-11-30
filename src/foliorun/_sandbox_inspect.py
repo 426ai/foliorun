@@ -196,6 +196,7 @@ def discover_skills(root, *, limit, exclude=(), budget=32768):
             finally:
                 if skill_fd is not None:
                     os.close(skill_fd)
+        found.sort(key=lambda item: item["path"])
         response = {"kind": "json", "value": found}
         if len(encoded(response)) > budget:
             raise InspectionFault("tool_result_invalid")

@@ -396,6 +396,7 @@ class Gateway:
                                 paths.append(value)
                 if paths:
                     await self.lazy.materialize(self.box, paths)
+                    self.check()
                 result = await self.box.execute(handler, args, call_id, self.job.limits)
         self.check()
         if (

@@ -1116,3 +1116,94 @@ def test_sandbox_skill_inspector_rejects_writable_or_symlink_entries(tmp_path):
             inspect_skill(str(skills_root), "/skills/linked/outside.md", 65536, read=True)
     finally:
         _restore_writable_tree(skills_root)
+
+
+async def test_discover_skills_sorts_by_full_path_for_hyphenated_skill_prefixes(tmp_path):
+    """Ensure full-path sorting matches host check for 'docx' vs 'docx-review'."""
+    posix_box = PosixSandboxHarness(
+        tmp_path / "prefix-sort-box",
+        preinstalled_skills={
+            "docx/SKILL.md": BASE_DOCX_SKILL,
+            "docx-review/SKILL.md": (
+                b"---\nname: synthetic-docx-review\ndescription: Fictional review guide.\n---\n"
+            ),
+        },
+    )
+    try:
+        posix_box.metadata = {"owner": "fictional", "scope": "fictional-scope", "run_id": "sort-1"}
+        session = adapter.OpenSandboxSession(posix_box.sdk_box("sort-box"))
+        discovered = await session.discover_skills(Limits())
+        assert [item["path"] for item in discovered["value"]] == [
+            "/skills/docx-review/SKILL.md",
+            "/skills/docx/SKILL.md",
+        ]
+    finally:
+        _restore_writable_tree(tmp_path / "prefix-sort-box")
+
+
+async def test_cancellation_during_skill_materialization_prevents_script_execution(case):
+    script_path = "/skills/synthetic-cancel/scripts/fill.py"
+    tools = ToolRegistry("cancel-guard", "1", release="1")
+    tools.register(
+        ToolSpec(
+            name="fill_slots",
+            description="Synthetic cancel-checked script tool.",
+            execution_location="sandbox",
+            effect="workspace_write",
+            input_schema=_closed_object_schema({}, ()),
+        ),
+        SandboxCommand(script=script_path),
+    )
+    case.bindings.install_tools(tools)
+    profile = case.profile.model_copy(update={"allowed_tools": ("fill_slots",)})
+    case.bindings.install_profile(profile)
+    case.runtime.config = RuntimeConfig(profile, case.scheduler)
+
+    executed = []
+    materialized = []
+    original_create = case.provider.create
+
+    async def create_cancelling_box(*args):
+        box = await original_create(*args)
+        original_mat = box.materialize
+
+        async def cancel_on_first_materialize(path, body, file):
+            materialized.append(path)
+            await original_mat(path, body, file)
+            case.executor.cancel_fence(active_run["id"])
+
+        async def should_not_execute(*_args, **_kwargs):
+            executed.append(True)
+            return {"kind": "json", "value": {"files": []}}
+
+        box.materialize = cancel_on_first_materialize
+        box.execute = should_not_execute
+        return box
+
+    case.provider.create = create_cancelling_box
+    active_run: dict[str, str] = {}
+
+    async def run_and_expect_cancel(_prompt, gateway, _checkpoint):
+        active_run["id"] = gateway.run_id
+        await gateway.invoke("fill_slots", {}, "cancel-mid-upload")
+        pytest.fail("Cancelled materialization must not return from invoke")
+
+    case.harness.run = run_and_expect_cancel
+    vfs = MemoryFS(
+        {
+            "/skills/synthetic-cancel/a_first.txt": b"first",
+            script_path: b'print("{\\"files\\":[]}")\n',
+            "/skills/synthetic-cancel/z_last.txt": b"last",
+        }
+    )
+    result = await case.runtime.run(
+        prompt="Cancel while uploading skill files.",
+        vfs=vfs,
+        tools=tools,
+        idempotency_key="cancel-skill-mat",
+    )
+    assert result.status == "CANCELLED"
+    assert executed == []
+    # Stopped immediately after the first materialized file once cancel_fence took effect.
+    assert materialized == ["/skills/synthetic-cancel/a_first.txt"]
+

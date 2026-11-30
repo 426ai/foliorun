@@ -236,8 +236,9 @@ async def freeze_vfs(
 
 
 class LazyFiles:
-    def __init__(self, store, bindings, files, limits):
+    def __init__(self, store, bindings, files, limits, *, check=None):
         self.store, self.bindings, self.files, self.limits = store, bindings, files, limits
+        self.check = check
         self.materialized = set()
 
     async def read(self, path):
@@ -280,7 +281,11 @@ class LazyFiles:
 
     async def materialize(self, box, paths):
         for path in paths:
+            if self.check is not None:
+                self.check()
             if path not in self.materialized:
                 body = await self.read(path)
+                if self.check is not None:
+                    self.check()
                 await box.materialize(path, body, self.files[path])
                 self.materialized.add(path)
