@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from importlib.resources import files
 from pathlib import PurePosixPath
+from typing import Literal
 
 from opensandbox.config import ConnectionConfig
 from opensandbox.manager import SandboxManager
@@ -19,7 +20,15 @@ from opensandbox.models.execd import RunCommandOpts
 from opensandbox.models.filesystem import WriteEntry
 from opensandbox.sandbox import Sandbox
 
-from ..contracts import AdapterDescriptor, Profile, RuntimeFault, canonical, digest, path_checked
+from ..contracts import (
+    AdapterDescriptor,
+    Profile,
+    RuntimeFault,
+    canonical,
+    digest,
+    path_checked,
+    skill_script_checked,
+)
 
 
 @dataclass(frozen=True)
@@ -60,6 +69,7 @@ class OpenSandboxProvider:
         verify_image: Callable[[OpenSandboxSession, Profile], Awaitable[None]] | None = None,
         resource: dict[str, str] | None = None,
         entrypoint: tuple[str, ...] | None = None,
+        skills_mode: Literal["merge", "replace"] = "merge",
     ):
         if not connection.api_key or any(character.isspace() for character in connection.api_key):
             raise RuntimeFault("opensandbox_key_required")
@@ -67,6 +77,8 @@ class OpenSandboxProvider:
             raise RuntimeFault("opensandbox_endpoint_required")
         if not owner.strip():
             raise RuntimeFault("opensandbox_owner_required")
+        if skills_mode not in {"merge", "replace"}:
+            raise RuntimeFault("invalid_skills_mode")
         self.connection = connection
         self.owner = owner
         self.tools = dict(tools or {})
@@ -74,6 +86,7 @@ class OpenSandboxProvider:
         self.verify_image = verify_image
         self.resource = dict(resource) if resource is not None else {"cpu": "1", "memory": "2Gi"}
         self.entrypoint = PreinstalledTool(entrypoint).argv if entrypoint is not None else None
+        self.skills_mode = skills_mode
 
     async def create(self, profile, run_id, scope):
         box = await Sandbox.create(
@@ -87,7 +100,12 @@ class OpenSandboxProvider:
             entrypoint=list(self.entrypoint) if self.entrypoint is not None else None,
             metadata={"owner": self.owner, "scope": scope, "run_id": run_id},
         )
-        session = OpenSandboxSession(box, tools=self.tools, seal_argv=self.seal_argv)
+        session = OpenSandboxSession(
+            box,
+            tools=self.tools,
+            seal_argv=self.seal_argv,
+            skills_mode=self.skills_mode,
+        )
         try:
             await session.verify_retention(
                 int(time.time()) + profile.limits.deadline_seconds + profile.collection_seconds
@@ -116,7 +134,13 @@ class OpenSandboxProvider:
                 for k, v in {"owner": self.owner, "scope": scope, "run_id": run_id}.items()
             ):
                 raise RuntimeFault("source_ownership_mismatch")
-            return OpenSandboxSession(box, tools=self.tools, seal_argv=self.seal_argv, sealed=True)
+            return OpenSandboxSession(
+                box,
+                tools=self.tools,
+                seal_argv=self.seal_argv,
+                sealed=True,
+                skills_mode=self.skills_mode,
+            )
         except BaseException:
             await box.close()
             raise
@@ -142,13 +166,25 @@ class OpenSandboxProvider:
 
 
 class OpenSandboxSession:
-    def __init__(self, box, *, tools=None, seal_argv=None, sealed=False):
+    def __init__(
+        self,
+        box,
+        *,
+        tools=None,
+        seal_argv=None,
+        sealed=False,
+        skills_mode: Literal["merge", "replace"] = "merge",
+    ):
+        if skills_mode not in {"merge", "replace"}:
+            raise RuntimeFault("invalid_skills_mode")
         self.box = box
         self.id = str(box.id)
         self.sealed = sealed
         self.tools = dict(tools or {})
         self.seal_argv = seal_argv
+        self.skills_mode = skills_mode
         self.retain_until = 0
+        self._materialized: set[str] = set()
 
     async def verify_retention(self, retain_until):
         info = await self.box.get_info()
@@ -171,9 +207,18 @@ class OpenSandboxSession:
     async def prepare(self, files, store, profile):
         await self.command(["mkdir", "-p", "/output", "/workspace", "/previous"])
         await self.command(["chown", "app:app", "/output", "/workspace"])
-        # Caller /skills is its own snapshot, not an overlay on preinstalled assets.
-        if any(p.startswith("/skills/") for p in files):
+        skill_roots = sorted(
+            {
+                path_checked("/skills/" + PurePosixPath(p).parts[2])
+                for p in files
+                if p.startswith("/skills/")
+            }
+        )
+        if self.skills_mode == "replace":
             await self.command(["rm", "-rf", "/skills"])
+        elif skill_roots:
+            # Merge by top-level Skill directory so unoverridden image Skills remain readable.
+            await self.command(["rm", "-rf", *skill_roots])
         # Empty, root-owned input roots are visible; file bodies are uploaded only on demand.
         roots = sorted({"/" + PurePosixPath(p).parts[1] for p in files})
         if roots:
@@ -193,17 +238,29 @@ class OpenSandboxSession:
         if digest(actual) != file.blob.sha256 or len(actual) != file.blob.size:
             raise RuntimeFault("materialization_integrity")
         await self.command(["chmod", "-R", "a-w", "/" + PurePosixPath(path).parts[1]])
+        self._materialized.add(path)
 
     async def execute(self, mapping, args, call_id, limits):
         if self.sealed:
             raise RuntimeFault("output_sealed")
-        binding = self.tools.get(mapping.entrypoint)
-        if binding is None:
-            raise RuntimeFault("sandbox_binding_unavailable")
+        script_target = getattr(mapping, "script", None)
+        entrypoint_target = getattr(mapping, "entrypoint", None)
+        if (script_target is None) == (entrypoint_target is None):
+            raise RuntimeFault("invalid_tool_binding")
+        if script_target is not None:
+            script = skill_script_checked(script_target)
+            if script not in self._materialized:
+                raise RuntimeFault("skill_script_missing")
+            argv = ("python", script)
+        else:
+            binding = self.tools.get(entrypoint_target)
+            if binding is None:
+                raise RuntimeFault("sandbox_binding_unavailable")
+            argv = binding.argv
         call = digest(call_id.encode())[:32]
         text = await self.command(
             [
-                *binding.argv,
+                *argv,
                 canonical(args).decode(),
                 "--call",
                 call,
@@ -213,6 +270,12 @@ class OpenSandboxSession:
         )
         try:
             result = json.loads(text)
+            if (
+                not isinstance(result, dict)
+                or not isinstance(result.get("files"), list)
+                or any(not isinstance(path, str) for path in result["files"])
+            ):
+                raise ValueError("invalid_receipt")
             for path in result["files"]:
                 path_checked(path, output=True)
         except Exception:
@@ -289,8 +352,149 @@ class OpenSandboxSession:
             raise RuntimeFault(fault)
         return result
 
+    async def discover_skills(self, limits, *, exclude=()):
+        if self.sealed:
+            raise RuntimeFault("output_sealed")
+        if self.skills_mode == "replace":
+            return {"kind": "json", "value": []}
+        source = files("foliorun").joinpath("_sandbox_inspect.py").read_text()
+        payload = {
+            "mode": "discover_skills",
+            "limit": limits.input_bytes,
+            "exclude": list(exclude),
+            "budget": min(limits.text_bytes, 131071),
+        }
+        fault = None
+        result = None
+        try:
+            text = await self.command(
+                ["python", "-I", "-c", source, canonical(payload).decode()],
+                app=True,
+                timeout=limits.command_seconds,
+            )
+            result = json.loads(text)
+            errors = {
+                "input_unavailable",
+                "input_changed",
+                "byte_budget",
+                "tool_result_invalid",
+                "file_inspection_failed",
+            }
+            if isinstance(result, dict) and set(result) == {"error"}:
+                code = result["error"]
+                fault = (
+                    code if isinstance(code, str) and code in errors else "file_inspection_invalid"
+                )
+            elif not self._valid_skill_discovery(result, limits, exclude):
+                fault = "file_inspection_invalid"
+        except Exception:
+            fault = "file_inspection_failed"
+        if fault is not None:
+            raise RuntimeFault(fault)
+        return result
+
+    async def inspect_skill_file(
+        self, path, limits, *, read=False, offset=0, length=1, exclude=()
+    ):
+        path_checked(path)
+        if not path.startswith("/skills/"):
+            raise RuntimeFault("invalid_path")
+        if self.sealed:
+            raise RuntimeFault("output_sealed")
+        if self.skills_mode == "replace":
+            raise RuntimeFault("input_missing")
+        source = files("foliorun").joinpath("_sandbox_inspect.py").read_text()
+        payload = {
+            "mode": "skill_file",
+            "path": path,
+            "limit": limits.input_bytes,
+            "read": read,
+            "offset": offset,
+            "length": length,
+            "budget": min(limits.text_bytes, 131071),
+            "exclude": list(exclude),
+        }
+        fault = None
+        result = None
+        try:
+            text = await self.command(
+                ["python", "-I", "-c", source, canonical(payload).decode()],
+                app=True,
+                timeout=limits.command_seconds,
+            )
+            result = json.loads(text)
+            errors = {
+                "invalid_path",
+                "input_missing",
+                "input_unavailable",
+                "input_changed",
+                "byte_budget",
+                "file_not_utf8",
+                "file_not_text",
+                "file_page_budget",
+                "file_inspection_failed",
+            }
+            if isinstance(result, dict) and set(result) == {"error"}:
+                code = result["error"]
+                fault = (
+                    code if isinstance(code, str) and code in errors else "file_inspection_invalid"
+                )
+            elif not self._valid_inspection(
+                result,
+                path,
+                limits,
+                read,
+                offset,
+                length,
+                size_limit=limits.input_bytes,
+            ):
+                fault = "file_inspection_invalid"
+        except Exception:
+            fault = "file_inspection_failed"
+        if fault is not None:
+            raise RuntimeFault(fault)
+        return result
+
     @staticmethod
-    def _valid_inspection(result, path, limits, read, offset, length):
+    def _valid_skill_discovery(result, limits, exclude):
+        if (
+            not isinstance(result, dict)
+            or set(result) != {"kind", "value"}
+            or result["kind"] != "json"
+            or not isinstance(result["value"], list)
+            or len(canonical(result)) > limits.text_bytes
+        ):
+            return False
+        excluded = {str(item) for item in exclude}
+        seen = []
+        for item in result["value"]:
+            if not isinstance(item, dict) or set(item) != {"path", "name", "description"}:
+                return False
+            path = item["path"]
+            if not isinstance(path, str):
+                return False
+            try:
+                path_checked(path)
+            except RuntimeFault:
+                return False
+            parts = PurePosixPath(path).parts
+            if (
+                len(parts) != 4
+                or parts[1] != "skills"
+                or parts[3] != "SKILL.md"
+                or parts[2] in excluded
+            ):
+                return False
+            for field in ("name", "description"):
+                val = item[field]
+                if val is not None and (not isinstance(val, str) or len(val) > 1024):
+                    return False
+            seen.append(path)
+        return seen == sorted(set(seen))
+
+    @staticmethod
+    def _valid_inspection(result, path, limits, read, offset, length, *, size_limit=None):
+        max_size = limits.output_bytes if size_limit is None else size_limit
         if (
             not isinstance(result, dict) or set(result) != {"kind", "value"}
             or result["kind"] != "json" or not isinstance(result["value"], dict)
@@ -309,7 +513,7 @@ class OpenSandboxSession:
             )
         return (
             set(value) == {"path", "size", "sha256"} and value["path"] == path
-            and type(value["size"]) is int and 0 <= value["size"] <= limits.output_bytes
+            and type(value["size"]) is int and 0 <= value["size"] <= max_size
             and isinstance(value["sha256"], str) and len(value["sha256"]) == 64
             and all(c in "0123456789abcdef" for c in value["sha256"])
         )

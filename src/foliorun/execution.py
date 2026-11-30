@@ -147,6 +147,7 @@ class Executor:
             validate_catalog(tuple(files.values()), job.limits)
             if any(f.blob.scope != job.scope for f in files.values()):
                 raise RuntimeFault("scope_mismatch")
+            registry.validate_inputs(files)
             checkpoint = None
             if job.session_revision:
                 session = self.store.get_record("session/" + job.session_id)[1]

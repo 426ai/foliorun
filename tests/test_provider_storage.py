@@ -155,10 +155,24 @@ async def test_image_protocol_verification_is_explicit_and_prepare_reads_no_mani
     session = adapter.OpenSandboxSession(box)
     await session.prepare({"/skills/fictional/SKILL.md": None}, case.store, case.profile)
     assert ["chown", "app:app", "/output", "/workspace"] in commands
-    assert ["rm", "-rf", "/skills"] in commands
+    assert ["rm", "-rf", "/skills/fictional"] in commands
+    assert ["rm", "-rf", "/skills"] not in commands
     assert ["chmod", "0555", "/skills"] in commands
     with pytest.raises(RuntimeFault, match="sandbox_seal_binding_required"):
         await session.seal(["/output/fictional"], case.profile.limits)
+
+    replace_commands = []
+
+    async def replace_command(text, opts):
+        replace_commands.append(shlex.split(text))
+        return SimpleNamespace(error=None, exit_code=0, text="")
+
+    replace_session = adapter.OpenSandboxSession(
+        SimpleNamespace(id="fictional-replace", commands=SimpleNamespace(run=replace_command)),
+        skills_mode="replace",
+    )
+    await replace_session.prepare({"/skills/fictional/SKILL.md": None}, case.store, case.profile)
+    assert ["rm", "-rf", "/skills"] in replace_commands
 
 
 @pytest.mark.parametrize(

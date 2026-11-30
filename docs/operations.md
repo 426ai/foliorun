@@ -53,7 +53,16 @@ trusted `seal_argv`. No vendor environment lookup is used by the adapter.
 It passes `Profile.image` to the SDK without interpreting tags/IDs/digests.
 Its resource request defaults to one CPU and two GiB, overridable by `resource`.
 The SDK's keepalive is used unless `entrypoint` is supplied. Supply per-tool
-argv through `PreinstalledTool`, never through model arguments. An optional
+argv through `PreinstalledTool` or bind a host-frozen read-only VFS script via
+`SandboxCommand(script="/skills/<skill-name>/scripts/<script>.py")`, never
+through model arguments. Bound scripts must exist in `effective_input_ref`
+(`skill_script_missing` otherwise); before execution, the adapter materializes
+`/skills/<skill-name>/` as `root:root` `0444` (`a-w`) and verifies byte count
+and SHA-256 before running `runuser -u app -- python <script_path> ...`. By
+default (`skills_mode="merge"`), `prepare()` replaces only top-level
+`/skills/<skill-name>` directories present in the VFS so unoverridden image
+Skills remain available to `discover_skills`, `stat_file` and `read_file`;
+`skills_mode="replace"` clears `/skills`. An optional
 `verify_image(session, profile)` executes after TTL verification and before
 input preparation. Use it for deployment-specific image/Skill attestation;
 immutable, trusted image selection and network isolation are host policies.
@@ -124,9 +133,10 @@ reconstruct an absent native checkpoint or reconcile an unknown seal command.
 Such a run cannot become a successful session through normal collection
 recovery. Do not use this as authorization to rerun the model.
 
-Inputs are uploaded only when selected through materialization. Caller Skill
-files remain part of the frozen VFS; they don't select tool bindings or image
-verification policy. Root bootstrap, execd, image code, tool bindings and the
+Inputs are uploaded only when selected through materialization or a bound VFS
+Skill script tool. Unbound caller Skill files remain passive VFS content; they
+do not select tool bindings, open shell access or alter image verification policy.
+Root bootstrap, execd, image code, tool bindings and the
 configured sealer are trusted. Programs must finish in the foreground with no
 background writers.
 This is not a network-isolation or hostile-root containment guarantee.

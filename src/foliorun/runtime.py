@@ -141,6 +141,7 @@ class Runtime:
         if set(overrides) - incoming.keys():
             raise RuntimeFault("input_override_missing")
         validate_catalog(tuple(merged.values()), profile.limits)
+        tools.validate_inputs(merged)
         effective = Snapshot(
             provider=snapshot.provider,
             scope=self.store.scope,

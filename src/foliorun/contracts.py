@@ -61,6 +61,27 @@ def path_checked(path: str, *, output: bool = False) -> str:
     return path
 
 
+def skill_script_checked(path: str) -> str:
+    if not isinstance(path, str):
+        raise RuntimeFault("invalid_skill_script_path")
+    path_checked(path)
+    p = PurePosixPath(path)
+    if (
+        p.parts[1] != "skills"
+        or len(p.parts) < 5
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", p.parts[2])
+        or p.parts[3] != "scripts"
+        or any(
+            not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}", part)
+            for part in p.parts[4:]
+        )
+        or not p.name.endswith(".py")
+        or len(p.name) <= 3
+    ):
+        raise RuntimeFault("invalid_skill_script_path")
+    return path
+
+
 def identifier(value: str) -> str:
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value):
         raise RuntimeFault("invalid_identifier")
