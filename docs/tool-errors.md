@@ -63,8 +63,8 @@ do not serialize raw exceptions, private journals/checkpoints or SDK objects.
 
 | Allowed code(s) | Status | Meaning |
 | --- | --- | --- |
-| `invalid_path`, `invalid_output_path`, `reserved_input_path` | `FAILED` | Noncanonical or unauthorized root; no arbitrary host fallback |
-| `input_missing` | `FAILED` | Canonical input/previous path absent from this run's frozen catalog |
+| `invalid_path`, `invalid_output_path`, `reserved_input_path`, `invalid_skill_script_path` | `FAILED` | Noncanonical, non-`.py` Skill script, or unauthorized root; no arbitrary host fallback |
+| `input_missing`, `skill_script_missing` | `FAILED` | Canonical input/previous path or bound VFS Skill script absent from this run's frozen catalog |
 | `input_unavailable`, `input_provider_unavailable`, `input_lease_expired`, `input_changed` | `FAILED` | Frozen bytes cannot be retrieved/verified |
 | `byte_budget`, `blob_integrity` | `FAILED` | Existing frozen byte/integrity constraints reject the read |
 | `output_missing` | `FAILED` | Current sandbox output does not exist |

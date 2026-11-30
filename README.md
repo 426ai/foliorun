@@ -129,7 +129,11 @@ alternative in the same run.
 Current outputs are read inside this run's sandbox; input text comes from the
 verified VFS. Workspace files, other runs, links and arbitrary host paths are
 not readable through these interfaces. Output inspection does not seal or submit.
-Skill catalogs carry name/description; full Skill text is read on demand.
+Skill catalogs carry name/description; full Skill text is read on demand. In
+`OpenSandboxProvider`, caller `/skills/<skill-name>` directories merge with and
+override matching top-level preinstalled image Skills by default (`skills_mode="merge"`),
+so unoverridden image Skills remain discoverable and readable without copying
+them into every VFS; pass `skills_mode="replace"` to clear preinstalled `/skills`.
 
 `MemoryFS` already holds bytes in memory. `FilesFS` captures caller-owned local
 exports and computes their hashes at construction, with symlink/change checks.
@@ -187,13 +191,20 @@ Also include the tool name in `profile.allowed_tools`. Definitions seal on
 installation so mutable schemas cannot silently change recovery identity.
 Change the release identity when changing a handler implementation.
 
-For sandbox routing, use `SandboxCommand(entrypoint="your-binding")` and inject
-the corresponding `PreinstalledTool(argv=(...))` into
-`OpenSandboxProvider(tools={...})`. The provider actually selects this fixed
-argv; the model supplies only schema-validated arguments, never executable
-paths or commands. See [`examples/bindings.py`](examples/bindings.py) for DOCX.
+For sandbox routing, either use `SandboxCommand(entrypoint="your-binding")` with
+a matching `PreinstalledTool(argv=(...))` in `OpenSandboxProvider(tools={...})`,
+or bind a frozen read-only VFS Skill script with
+`SandboxCommand(script="/skills/<skill-name>/scripts/<script>.py")`. Script
+bindings accept only canonical `.py` paths under `/skills/<skill-name>/scripts/...`,
+are sealed into `Tools.seal()` and `JobSpec`, and fail fast with
+`skill_script_missing` unless present in `effective_input_ref`. Before dispatch,
+all frozen files under `/skills/<skill-name>/` materialize as `root:root` `0444`
+(`a-w`) with byte-length and SHA-256 verification, then execute as
+`runuser -u app -- python <script_path> <canonical_json_args> --call <call_id>`.
+In both modes, the model supplies only closed schema-validated arguments, never
+executable paths or shell commands. See [`examples/bindings.py`](examples/bindings.py) for DOCX.
 Its optional `source` parameter is explicitly bound through `input_paths`.
-Tools must be foreground, synchronous preinstalled programs with no background
+Tools must be foreground, synchronous programs with no background
 writers. Supply a trusted `seal_argv` implementing the adapter's output seal
 contract. The example image includes such a sealer; the adapter has no default
 tool or sealer command.

@@ -3,13 +3,24 @@
 import re
 import time
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Literal
 
 from jsonschema import Draft202012Validator
+from pydantic import model_validator
 
 from ._sandbox_inspect import InspectionFault, text_page
-from .contracts import BindingRef, FileRef, Frozen, RuntimeFault, canonical, digest, path_checked
+from .contracts import (
+    BindingRef,
+    FileRef,
+    Frozen,
+    RuntimeFault,
+    canonical,
+    digest,
+    path_checked,
+    skill_script_checked,
+)
 
 
 class ToolSpec(Frozen):
@@ -24,9 +35,48 @@ class ToolSpec(Frozen):
 
 
 class SandboxCommand(Frozen):
-    """Name of a host-injected preinstalled provider binding, never a model-selected argv."""
+    """Host-bound preinstalled entrypoint or frozen VFS Skill script, never model-selected."""
 
-    entrypoint: str
+    entrypoint: str | None = None
+    script: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_target_types(cls, value):
+        if isinstance(value, dict):
+            if "entrypoint" in value and value["entrypoint"] is not None and not isinstance(
+                value["entrypoint"], str
+            ):
+                raise RuntimeFault("invalid_tool_binding")
+            if "script" in value and value["script"] is not None and not isinstance(
+                value["script"], str
+            ):
+                raise RuntimeFault("invalid_skill_script_path")
+        return value
+
+    @model_validator(mode="after")
+    def valid_target(self):
+        if (self.entrypoint is None) == (self.script is None):
+            raise RuntimeFault("invalid_tool_binding")
+        if self.entrypoint is not None:
+            if not self.entrypoint or any(
+                c.isspace() or ord(c) < 32 or ord(c) == 127 for c in self.entrypoint
+            ):
+                raise RuntimeFault("invalid_tool_binding")
+        else:
+            skill_script_checked(self.script)
+        return self
+
+    @property
+    def skill_name(self) -> str | None:
+        if self.script is None:
+            return None
+        return PurePosixPath(self.script).parts[2]
+
+    @property
+    def skill_root(self) -> str | None:
+        name = self.skill_name
+        return f"/skills/{name}" if name is not None else None
 
 
 @dataclass(frozen=True)
@@ -88,7 +138,7 @@ class ToolRegistry:
                     "tools": [
                         {
                             "spec": s.model_dump(mode="json"),
-                            "mapping": h.model_dump(mode="json")
+                            "mapping": h.model_dump(mode="json", exclude_none=True)
                             if isinstance(h, SandboxCommand)
                             else "host-installed",
                         }
@@ -102,6 +152,22 @@ class ToolRegistry:
             )
             self._sealed = True
         return self._ref
+
+    def bound_skill_scripts(self) -> tuple[str, ...]:
+        return tuple(
+            sorted(
+                {
+                    h.script
+                    for _, h in self._entries.values()
+                    if isinstance(h, SandboxCommand) and h.script is not None
+                }
+            )
+        )
+
+    def validate_inputs(self, available_paths) -> None:
+        for script in self.bound_skill_scripts():
+            if script not in available_paths:
+                raise RuntimeFault("skill_script_missing")
 
     @property
     def descriptor(self):
@@ -271,17 +337,20 @@ class Gateway:
         if name == "list_files":
             result = {"kind": "json", "value": sorted(self.files)}
         elif name == "discover_skills":
-            found = []
+            found_by_path = {}
+            discover = getattr(self.box, "discover_skills", None)
+            if discover is not None:
+                retained = await discover(self.job.limits, exclude=self._overridden_skill_names())
+                for item in retained["value"]:
+                    found_by_path[item["path"]] = item
             for path, file in self.files.items():
                 if path.startswith("/skills/") and path.endswith("/SKILL.md"):
-                    found.append(
-                        {
-                            "path": path,
-                            "name": getattr(file, "skill_name", None),
-                            "description": getattr(file, "skill_description", None),
-                        }
-                    )
-            result = {"kind": "json", "value": found}
+                    found_by_path[path] = {
+                        "path": path,
+                        "name": getattr(file, "skill_name", None),
+                        "description": getattr(file, "skill_description", None),
+                    }
+            result = {"kind": "json", "value": [found_by_path[p] for p in sorted(found_by_path)]}
         elif name in {"read_file", "stat_file"}:
             result = await self.inspect_file(name, args)
         elif name == "materialize_files":
@@ -307,17 +376,27 @@ class Gateway:
                     args, ToolContext(self.job.scope, self.run_id, call_id, self.check)
                 )
             else:
+                paths = []
+                if handler.script is not None:
+                    if handler.script not in self.files:
+                        raise RuntimeFault("skill_script_missing")
+                    if self.lazy is None:
+                        raise RuntimeFault("materialization_unavailable")
+                    skill_prefix = handler.skill_root + "/"
+                    paths.extend(sorted(p for p in self.files if p.startswith(skill_prefix)))
                 if spec.input_paths:
                     if self.lazy is None:
                         raise RuntimeFault("materialization_unavailable")
-                    paths = []
                     for field in spec.input_paths:
                         value = args.get(field)
                         if value is not None:
                             if not isinstance(value, str) or value not in self.files:
                                 raise RuntimeFault("input_missing")
-                            paths.append(value)
+                            if value not in paths:
+                                paths.append(value)
+                if paths:
                     await self.lazy.materialize(self.box, paths)
+                    self.check()
                 result = await self.box.execute(handler, args, call_id, self.job.limits)
         self.check()
         if (
@@ -340,6 +419,9 @@ class Gateway:
         self.journal.complete(key, result)
         return result
 
+    def _overridden_skill_names(self) -> list[str]:
+        return sorted({PurePosixPath(p).parts[2] for p in self.files if p.startswith("/skills/")})
+
     async def inspect_file(self, name, args):
         path = args["path"]
         limits = self.job.limits
@@ -359,6 +441,25 @@ class Gateway:
             path_checked(path)
         file = self.files.get(path)
         if file is None:
+            if not previous and path.startswith("/skills/"):
+                parts = PurePosixPath(path).parts
+                overridden = self._overridden_skill_names()
+                if len(parts) >= 4 and parts[2] not in set(overridden):
+                    inspect_skill = getattr(self.box, "inspect_skill_file", None)
+                    if inspect_skill is not None:
+                        try:
+                            return await inspect_skill(
+                                path,
+                                limits,
+                                read=read,
+                                offset=offset,
+                                length=length,
+                                exclude=overridden,
+                            )
+                        except RuntimeFault as exc:
+                            if read and exc.code in {"file_not_utf8", "file_not_text"}:
+                                return {"kind": "json", "value": {"error": {"code": exc.code}}}
+                            raise
             raise RuntimeFault("input_missing")
         if not read:
             return {"kind": "json", "value": {
