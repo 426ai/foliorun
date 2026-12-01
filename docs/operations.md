@@ -56,9 +56,20 @@ The SDK's keepalive is used unless `entrypoint` is supplied. Supply per-tool
 argv through `PreinstalledTool` or bind a host-frozen read-only VFS script via
 `SandboxCommand(script="/skills/<skill-name>/scripts/<script>.py")`, never
 through model arguments. Bound scripts must exist in `effective_input_ref`
-(`skill_script_missing` otherwise); before execution, the adapter materializes
-`/skills/<skill-name>/` as `root:root` `0444` (`a-w`) and verifies byte count
-and SHA-256 before running `runuser -u app -- python <script_path> ...`. By
+(`skill_script_missing` otherwise); before execution, the adapter batch-materializes
+selected VFS inputs and `/skills/<skill-name>/` files as `0444` (`a-w`, `root:root`
+under `user_isolation="runuser"`) via a single multipart upload with host-side byte
+count and SHA-256 read-back verification before running
+`runuser -u app -- python <script_path> ...`. By default (`user_isolation="runuser"`),
+`prepare()` initializes directories in one shell command with `chown app:app` and
+drops privileges via `runuser -u app --`. For capability-dropped (`--cap-drop=ALL`,
+`CapEff=0`) or single-UID containers lacking `CAP_CHOWN`, `CAP_DAC_OVERRIDE`,
+`CAP_SETGID`, or `CAP_SETUID`, configure `user_isolation="none"` (or `"auto"` to
+probe `/proc/self/status` `CapEff` and `euid` inside `prepare()`): this omits
+`chown`, `runuser`, and upload owner/group metadata while preserving `0555`/`0444`
+read-only modes, canonical path validation, `skill_script_checked`, and SHA-256
+verification. Because same-UID processes without user switching can still `chmod`
+files they own, pair `user_isolation="none"` with container-level isolation. By
 default (`skills_mode="merge"`), `prepare()` replaces only top-level
 `/skills/<skill-name>` directories present in the VFS so unoverridden image
 Skills remain available to `discover_skills`, `stat_file` and `read_file`;

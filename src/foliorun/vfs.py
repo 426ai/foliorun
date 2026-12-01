@@ -280,12 +280,34 @@ class LazyFiles:
         return bytes(data)
 
     async def materialize(self, box, paths):
+        pending: list[str] = []
+        seen: set[str] = set()
         for path in paths:
+            if path not in self.materialized and path not in seen:
+                pending.append(path)
+                seen.add(path)
+        if not pending:
             if self.check is not None:
                 self.check()
-            if path not in self.materialized:
+            return
+        batch = getattr(box, "materialize_many", None)
+        if batch is not None:
+            items = []
+            for path in pending:
+                if self.check is not None:
+                    self.check()
                 body = await self.read(path)
                 if self.check is not None:
                     self.check()
-                await box.materialize(path, body, self.files[path])
-                self.materialized.add(path)
+                items.append((path, body, self.files[path]))
+            await batch(items)
+            self.materialized.update(pending)
+            return
+        for path in pending:
+            if self.check is not None:
+                self.check()
+            body = await self.read(path)
+            if self.check is not None:
+                self.check()
+            await box.materialize(path, body, self.files[path])
+            self.materialized.add(path)

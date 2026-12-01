@@ -154,11 +154,20 @@ class PosixSandboxHarness:
 
     ROOT_NAMES = ("output", "workspace", "previous", "documents", "materials", "inputs", "skills")
 
-    def __init__(self, base: Path, *, preinstalled_skills: dict[str, bytes] | None = None):
+    def __init__(
+        self,
+        base: Path,
+        *,
+        preinstalled_skills: dict[str, bytes] | None = None,
+        cap_drop: bool = False,
+    ):
         self.base = base.resolve()
         self.base.mkdir(parents=True, exist_ok=True)
+        self.cap_drop = cap_drop
         self.commands: list[tuple[bool, list[str]]] = []
+        self.raw_commands: list[str] = []
         self.write_entries: list[adapter.WriteEntry] = []
+        self.write_batches: list[list[adapter.WriteEntry]] = []
         self.killed = False
         self.closed = False
         if preinstalled_skills:
@@ -196,13 +205,25 @@ class PosixSandboxHarness:
         return arg
 
     async def write_files(self, entries):
-        for entry in entries:
+        batch = list(entries)
+        self.write_batches.append(batch)
+        for entry in batch:
             self.write_entries.append(entry)
+            if self.cap_drop and (entry.owner is not None or entry.group is not None):
+                raise PermissionError("EPERM: CAP_CHOWN not permitted")
             target = self.map_path(entry.path)
-            _restore_writable_tree(target.parent)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists():
-                os.chmod(target, 0o600)
+            if self.cap_drop:
+                if not target.parent.is_dir():
+                    raise FileNotFoundError(target.parent)
+                if (target.parent.stat().st_mode & 0o200) == 0:
+                    raise PermissionError(f"EACCES: {target.parent} not writable")
+                if target.exists() and (target.stat().st_mode & 0o200) == 0:
+                    raise PermissionError(f"EACCES: {target} not writable")
+            else:
+                _restore_writable_tree(target.parent)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    os.chmod(target, 0o600)
             target.write_bytes(entry.data)
             # WriteEntry.mode uses decimal-encoded octal (444 -> 0o444).
             octal_mode = int(str(entry.mode), 8)
@@ -217,33 +238,80 @@ class PosixSandboxHarness:
 
         return stream()
 
-    async def run_command(self, text: str, opts):
-        argv = shlex.split(text)
-        assert opts.working_directory == "/workspace"
-        is_app = argv[:4] == ["runuser", "-u", "app", "--"]
-        inner = argv[4:] if is_app else argv
-        self.commands.append((is_app, inner))
+    @staticmethod
+    def _split_top_level_and(text: str) -> list[list[str]]:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=";&")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+        segments: list[list[str]] = [[]]
+        if_depth = 0
+        for tok in tokens:
+            if tok == "if":
+                if_depth += 1
+            elif tok == "fi" and if_depth > 0:
+                if_depth -= 1
+            if tok == "&&" and if_depth == 0:
+                segments.append([])
+            else:
+                segments[-1].append(tok)
+        return [seg for seg in segments if seg]
 
-        if not is_app:
-            cmd = inner[0]
-            if cmd == "mkdir":
-                assert inner[1] == "-p"
-                for vpath in inner[2:]:
-                    local = self.map_path(vpath)
+    def _run_root_step(self, inner: list[str]):
+        # Handle conditional unlock guard:
+        # if [ -d <path> ] && [ ! -L <path> ]; then chmod [-R] u+w <path>; fi
+        if inner and inner[0] == "if":
+            then_idx = inner.index("then")
+            fi_idx = inner.index("fi")
+            cond_tokens = inner[1:then_idx]
+            body_tokens = [t for t in inner[then_idx + 1 : fi_idx] if t != ";"]
+            assert cond_tokens[0] == "[" and cond_tokens[1] == "-d"
+            target_vpath = cond_tokens[2]
+            local = self.map_path(target_vpath)
+            if local.is_dir() and not local.is_symlink():
+                return self._run_root_step(body_tokens)
+            return SimpleNamespace(error=None, exit_code=0, text="")
+
+        self.commands.append((False, inner))
+        cmd = inner[0]
+        if cmd == "mkdir":
+            assert inner[1] == "-p"
+            for vpath in inner[2:]:
+                local = self.map_path(vpath)
+                if self.cap_drop:
+                    # Without CAP_DAC_OVERRIDE, creating inside a 0555 directory fails with EACCES.
+                    try:
+                        local.mkdir(parents=True, exist_ok=True)
+                    except PermissionError:
+                        return SimpleNamespace(error=None, exit_code=1, text="")
+                else:
                     for ancestor in reversed([local, *local.parents]):
                         if ancestor == self.base or not ancestor.is_relative_to(self.base):
                             continue
                         if ancestor.exists() and not ancestor.is_symlink():
                             os.chmod(ancestor, ancestor.stat().st_mode | 0o700)
                     local.mkdir(parents=True, exist_ok=True)
-                return SimpleNamespace(error=None, exit_code=0, text="")
-            if cmd == "chown":
-                return SimpleNamespace(error=None, exit_code=0, text="")
-            if cmd == "rm":
-                assert inner[1] == "-rf"
-                for vpath in inner[2:]:
-                    local = self.map_path(vpath)
-                    if local.exists() or local.is_symlink():
+            return SimpleNamespace(error=None, exit_code=0, text="")
+        if cmd == "chown":
+            if self.cap_drop:
+                return SimpleNamespace(error=None, exit_code=1, text="")
+            return SimpleNamespace(error=None, exit_code=0, text="")
+        if cmd == "rm":
+            assert inner[1] in {"-rf", "-f"}
+            recursive = inner[1] == "-rf"
+            for vpath in inner[2:]:
+                local = self.map_path(vpath)
+                if local.exists() or local.is_symlink():
+                    if self.cap_drop:
+                        try:
+                            if local.is_symlink() or local.is_file():
+                                local.unlink()
+                            elif recursive:
+                                shutil.rmtree(local)
+                            else:
+                                return SimpleNamespace(error=None, exit_code=1, text="")
+                        except PermissionError:
+                            return SimpleNamespace(error=None, exit_code=1, text="")
+                    else:
                         parent = local.parent
                         old_parent_mode = parent.stat().st_mode
                         os.chmod(parent, old_parent_mode | 0o700)
@@ -251,47 +319,111 @@ class PosixSandboxHarness:
                             if local.is_symlink() or local.is_file():
                                 os.chmod(local, 0o600) if not local.is_symlink() else None
                                 local.unlink()
-                            else:
+                            elif recursive:
                                 _restore_writable_tree(local)
                                 shutil.rmtree(local)
+                            else:
+                                return SimpleNamespace(error=None, exit_code=1, text="")
                         finally:
                             os.chmod(parent, old_parent_mode)
+            return SimpleNamespace(error=None, exit_code=0, text="")
+        if cmd == "chmod":
+            if inner[1] == "-R" and inner[2] == "a-w":
+                for vpath in inner[3:]:
+                    local = self.map_path(vpath)
+                    if local.exists():
+                        items = [*sorted(local.rglob("*"), reverse=True), local]
+                        for item in items:
+                            if not item.is_symlink():
+                                os.chmod(item, item.stat().st_mode & ~0o222)
                 return SimpleNamespace(error=None, exit_code=0, text="")
-            if cmd == "chmod":
-                if inner[1] == "-R" and inner[2] == "a-w":
-                    for vpath in inner[3:]:
-                        local = self.map_path(vpath)
-                        if local.exists():
-                            items = [*sorted(local.rglob("*"), reverse=True), local]
-                            for item in items:
-                                if not item.is_symlink():
-                                    os.chmod(item, item.stat().st_mode & ~0o222)
-                    return SimpleNamespace(error=None, exit_code=0, text="")
-                mode = int(inner[1], 8)
+            if inner[1] == "-R" and inner[2] == "u+w":
+                for vpath in inner[3:]:
+                    local = self.map_path(vpath)
+                    if local.exists():
+                        for item in [local, *sorted(local.rglob("*"))]:
+                            if not item.is_symlink():
+                                os.chmod(item, item.stat().st_mode | 0o200)
+                return SimpleNamespace(error=None, exit_code=0, text="")
+            if inner[1] == "u+w":
                 for vpath in inner[2:]:
                     local = self.map_path(vpath)
-                    os.chmod(local, mode)
+                    if local.exists() and not local.is_symlink():
+                        os.chmod(local, local.stat().st_mode | 0o200)
                 return SimpleNamespace(error=None, exit_code=0, text="")
-            if cmd == "seal-output":
-                paths = json.loads(inner[1])
-                output_root = self.map_path("/output")
-                for item in sorted(output_root.rglob("*"), reverse=True):
-                    assert not item.is_symlink()
-                    os.chmod(item, 0o555 if item.is_dir() else 0o444)
-                os.chmod(output_root, 0o555)
-                sealed = []
-                for vpath in paths:
-                    local = self.map_path(vpath)
-                    raw = local.read_bytes()
-                    sealed.append({
-                        "path": vpath,
-                        "size": len(raw),
-                        "sha256": hashlib.sha256(raw).hexdigest(),
-                    })
-                return SimpleNamespace(error=None, exit_code=0, text=json.dumps(sealed))
-            raise AssertionError(f"Unexpected root command: {inner}")
+            mode = int(inner[1], 8)
+            for vpath in inner[2:]:
+                local = self.map_path(vpath)
+                os.chmod(local, mode)
+            return SimpleNamespace(error=None, exit_code=0, text="")
+        if cmd == "seal-output":
+            paths = json.loads(inner[1])
+            output_root = self.map_path("/output")
+            for item in sorted(output_root.rglob("*"), reverse=True):
+                assert not item.is_symlink()
+                os.chmod(item, 0o555 if item.is_dir() else 0o444)
+            os.chmod(output_root, 0o555)
+            sealed = []
+            for vpath in paths:
+                local = self.map_path(vpath)
+                raw = local.read_bytes()
+                sealed.append({
+                    "path": vpath,
+                    "size": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                })
+            return SimpleNamespace(error=None, exit_code=0, text=json.dumps(sealed))
+        raise AssertionError(f"Unexpected root command: {inner}")
 
-        # Low-privilege app execution (`runuser -u app -- ...`).
+    async def run_command(self, text: str, opts):
+        assert opts.working_directory == "/workspace"
+        self.raw_commands.append(text)
+
+        # Handle auto user-isolation capability probe (standalone or combined with prepare).
+        if text.startswith("_foliorun_mode=$("):
+            mode = "none" if self.cap_drop else "runuser"
+            marker = (
+                'elif [ "$_foliorun_mode" = "none" ]; then '
+                if mode == "none"
+                else 'if [ "$_foliorun_mode" = "runuser" ]; then '
+            )
+            start = text.index(marker) + len(marker)
+            end_marker = (
+                "; else exit 1; fi" if mode == "none" else '; elif [ "$_foliorun_mode" = "none" ]'
+            )
+            branch_cmd = text[start : text.index(end_marker, start)]
+            for seg in self._split_top_level_and(branch_cmd):
+                res = self._run_root_step(seg)
+                if res.exit_code != 0:
+                    return res
+            return SimpleNamespace(error=None, exit_code=0, text=mode + "\n")
+
+        if text == shlex.join(["python", "-I", "-c", adapter._CAP_PROBE_SCRIPT]):
+            mode = "none" if self.cap_drop else "runuser"
+            self.commands.append((False, ["python", "-I", "-c", adapter._CAP_PROBE_SCRIPT]))
+            return SimpleNamespace(error=None, exit_code=0, text=mode + "\n")
+
+        segments = self._split_top_level_and(text)
+        if len(segments) > 1 or (
+            segments
+            and segments[0][0] in {"mkdir", "chown", "rm", "chmod", "seal-output", "if"}
+        ):
+            res = SimpleNamespace(error=None, exit_code=0, text="")
+            for seg in segments:
+                res = self._run_root_step(seg)
+                if res.exit_code != 0:
+                    return res
+            return res
+
+        argv = shlex.split(text)
+        is_app = argv[:4] == ["runuser", "-u", "app", "--"]
+        if is_app and self.cap_drop:
+            self.commands.append((True, argv[4:]))
+            return SimpleNamespace(error=None, exit_code=1, text="")
+        inner = argv[4:] if is_app else argv
+        self.commands.append((is_app, inner))
+
+        # Low-privilege app execution (`runuser -u app -- ...`) or direct cap-drop execution.
         inspector_src = files("foliorun").joinpath("_sandbox_inspect.py").read_text()
         if inner[:3] == ["python", "-I", "-c"] and inner[3] == inspector_src:
             patched = (

@@ -7,7 +7,7 @@ import mimetypes
 import shlex
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from importlib.resources import files
@@ -28,6 +28,25 @@ from ..contracts import (
     digest,
     path_checked,
     skill_script_checked,
+)
+
+UserIsolation = Literal["runuser", "none", "auto"]
+_USER_ISOLATION_MODES = {"runuser", "none", "auto"}
+
+# Linux CapEff bits needed for chown app:app, DAC override on 0555 dirs, and runuser -u app:
+# CAP_CHOWN (0) | CAP_DAC_OVERRIDE (1) | CAP_SETGID (6) | CAP_SETUID (7) == 0xC3.
+_CAP_PROBE_SCRIPT = (
+    "import os\n"
+    "cap = 0\n"
+    "try:\n"
+    "    with open('/proc/self/status', encoding='utf-8') as f:\n"
+    "        for line in f:\n"
+    "            if line.startswith('CapEff:'):\n"
+    "                cap = int(line.split()[1], 16)\n"
+    "                break\n"
+    "except OSError:\n"
+    "    pass\n"
+    "print('runuser' if (os.geteuid() == 0 and (cap & 0xC3) == 0xC3) else 'none')\n"
 )
 
 
@@ -70,6 +89,7 @@ class OpenSandboxProvider:
         resource: dict[str, str] | None = None,
         entrypoint: tuple[str, ...] | None = None,
         skills_mode: Literal["merge", "replace"] = "merge",
+        user_isolation: UserIsolation = "runuser",
     ):
         if not connection.api_key or any(character.isspace() for character in connection.api_key):
             raise RuntimeFault("opensandbox_key_required")
@@ -79,6 +99,8 @@ class OpenSandboxProvider:
             raise RuntimeFault("opensandbox_owner_required")
         if skills_mode not in {"merge", "replace"}:
             raise RuntimeFault("invalid_skills_mode")
+        if user_isolation not in _USER_ISOLATION_MODES:
+            raise RuntimeFault("invalid_user_isolation")
         self.connection = connection
         self.owner = owner
         self.tools = dict(tools or {})
@@ -87,6 +109,7 @@ class OpenSandboxProvider:
         self.resource = dict(resource) if resource is not None else {"cpu": "1", "memory": "2Gi"}
         self.entrypoint = PreinstalledTool(entrypoint).argv if entrypoint is not None else None
         self.skills_mode = skills_mode
+        self.user_isolation = user_isolation
 
     async def create(self, profile, run_id, scope):
         box = await Sandbox.create(
@@ -105,6 +128,7 @@ class OpenSandboxProvider:
             tools=self.tools,
             seal_argv=self.seal_argv,
             skills_mode=self.skills_mode,
+            user_isolation=self.user_isolation,
         )
         try:
             await session.verify_retention(
@@ -140,6 +164,7 @@ class OpenSandboxProvider:
                 seal_argv=self.seal_argv,
                 sealed=True,
                 skills_mode=self.skills_mode,
+                user_isolation=self.user_isolation,
             )
         except BaseException:
             await box.close()
@@ -174,17 +199,30 @@ class OpenSandboxSession:
         seal_argv=None,
         sealed=False,
         skills_mode: Literal["merge", "replace"] = "merge",
+        user_isolation: UserIsolation = "runuser",
     ):
         if skills_mode not in {"merge", "replace"}:
             raise RuntimeFault("invalid_skills_mode")
+        if user_isolation not in _USER_ISOLATION_MODES:
+            raise RuntimeFault("invalid_user_isolation")
         self.box = box
         self.id = str(box.id)
         self.sealed = sealed
         self.tools = dict(tools or {})
         self.seal_argv = seal_argv
         self.skills_mode = skills_mode
+        self.user_isolation = user_isolation
+        self._drop_privileges: bool | None = (
+            True if user_isolation == "runuser" else False if user_isolation == "none" else None
+        )
         self.retain_until = 0
         self._materialized: set[str] = set()
+
+    @property
+    def effective_user_isolation(self) -> Literal["runuser", "none"] | None:
+        if self._drop_privileges is None:
+            return None
+        return "runuser" if self._drop_privileges else "none"
 
     async def verify_retention(self, retain_until):
         info = await self.box.get_info()
@@ -192,8 +230,7 @@ class OpenSandboxSession:
             raise RuntimeFault("sandbox_retention_unavailable")
         self.retain_until = retain_until
 
-    async def command(self, argv, *, app=False, timeout=90):
-        command = shlex.join((["runuser", "-u", "app", "--"] if app else []) + argv)
+    async def _run_shell(self, command: str, *, timeout=90) -> str:
         result = await self.box.commands.run(
             command,
             opts=RunCommandOpts(timeout=timedelta(seconds=timeout), working_directory="/workspace"),
@@ -204,9 +241,34 @@ class OpenSandboxSession:
             raise RuntimeFault("command_output_budget")
         return result.text
 
-    async def prepare(self, files, store, profile):
-        await self.command(["mkdir", "-p", "/output", "/workspace", "/previous"])
-        await self.command(["chown", "app:app", "/output", "/workspace"])
+    async def _detect_user_isolation(self) -> bool:
+        if self._drop_privileges is not None:
+            return self._drop_privileges
+        text = await self._run_shell(shlex.join(["python", "-I", "-c", _CAP_PROBE_SCRIPT]))
+        mode = text.strip()
+        if mode not in {"runuser", "none"}:
+            raise RuntimeFault("sandbox_command_failed")
+        self._drop_privileges = mode == "runuser"
+        return self._drop_privileges
+
+    async def command(self, argv, *, app=False, timeout=90):
+        drop = self._drop_privileges
+        if app and drop is None:
+            drop = await self._detect_user_isolation()
+        prefix = ["runuser", "-u", "app", "--"] if (app and drop) else []
+        return await self._run_shell(shlex.join(prefix + list(argv)), timeout=timeout)
+
+    @staticmethod
+    def _validate_materialize_path(path: str) -> str:
+        if path.startswith("/previous/"):
+            path_checked("/output/" + path.removeprefix("/previous/"), output=True)
+        else:
+            path_checked(path)
+        return path
+
+    def _prepare_shell_command(self, files, *, drop_privileges: bool) -> str:
+        for path in files:
+            self._validate_materialize_path(path)
         skill_roots = sorted(
             {
                 path_checked("/skills/" + PurePosixPath(p).parts[2])
@@ -214,31 +276,121 @@ class OpenSandboxSession:
                 if p.startswith("/skills/")
             }
         )
-        if self.skills_mode == "replace":
-            await self.command(["rm", "-rf", "/skills"])
-        elif skill_roots:
-            # Merge by top-level Skill directory so unoverridden image Skills remain readable.
-            await self.command(["rm", "-rf", *skill_roots])
-        # Empty, root-owned input roots are visible; file bodies are uploaded only on demand.
+        # Empty input roots are visible; file bodies are uploaded only on demand.
         roots = sorted({"/" + PurePosixPath(p).parts[1] for p in files})
+        steps: list[str] = [
+            shlex.join(["mkdir", "-p", "/output", "/workspace", "/previous"]),
+        ]
+        if drop_privileges:
+            steps.append(shlex.join(["chown", "app:app", "/output", "/workspace"]))
+            if self.skills_mode == "replace":
+                steps.append(shlex.join(["rm", "-rf", "/skills"]))
+            elif skill_roots:
+                # Merge by top-level Skill directory so unoverridden image Skills remain readable.
+                steps.append(shlex.join(["rm", "-rf", *skill_roots]))
+        else:
+            steps.append(shlex.join(["chmod", "0755", "/output", "/workspace"]))
+            if self.skills_mode == "replace":
+                q = shlex.quote("/skills")
+                steps.append(f"if [ -d {q} ] && [ ! -L {q} ]; then chmod -R u+w {q}; fi")
+                steps.append(shlex.join(["rm", "-rf", "/skills"]))
+            elif skill_roots:
+                q_skills = shlex.quote("/skills")
+                steps.append(
+                    f"if [ -d {q_skills} ] && [ ! -L {q_skills} ]; then chmod u+w {q_skills}; fi"
+                )
+                for sr in skill_roots:
+                    q_sr = shlex.quote(sr)
+                    steps.append(
+                        f"if [ -d {q_sr} ] && [ ! -L {q_sr} ]; then chmod -R u+w {q_sr}; fi"
+                    )
+                steps.append(shlex.join(["rm", "-rf", *skill_roots]))
         if roots:
-            await self.command(["mkdir", "-p", *roots])
-            await self.command(["chmod", "0555", *roots])
+            steps.append(shlex.join(["mkdir", "-p", *roots]))
+            steps.append(shlex.join(["chmod", "0555", *roots]))
+        return " && ".join(steps)
+
+    async def prepare(self, files, store, profile):
+        if self._drop_privileges is not None:
+            cmd = self._prepare_shell_command(files, drop_privileges=self._drop_privileges)
+            await self._run_shell(cmd)
+            return
+        runuser_cmd = self._prepare_shell_command(files, drop_privileges=True)
+        capdrop_cmd = self._prepare_shell_command(files, drop_privileges=False)
+        probe = shlex.join(["python", "-I", "-c", _CAP_PROBE_SCRIPT])
+        combined = (
+            f"_foliorun_mode=$({probe}) || exit 1; "
+            f'if [ "$_foliorun_mode" = "runuser" ]; then {runuser_cmd}; '
+            f'elif [ "$_foliorun_mode" = "none" ]; then {capdrop_cmd}; '
+            f"else exit 1; fi && printf '%s\\n' \"$_foliorun_mode\""
+        )
+        text = await self._run_shell(combined)
+        mode = text.strip()
+        if mode not in {"runuser", "none"}:
+            raise RuntimeFault("sandbox_command_failed")
+        self._drop_privileges = mode == "runuser"
 
     async def materialize(self, path, body, file):
-        if path.startswith("/previous/"):
-            path_checked("/output/" + path.removeprefix("/previous/"), output=True)
+        await self.materialize_many([(path, body, file)])
+
+    async def materialize_many(self, items):
+        batch = list(items)
+        if not batch:
+            return
+        seen: set[str] = set()
+        for path, _body, _file in batch:
+            self._validate_materialize_path(path)
+            if path in seen:
+                raise RuntimeFault("invalid_path")
+            seen.add(path)
+
+        drop = self._drop_privileges
+        if drop is None:
+            drop = await self._detect_user_isolation()
+
+        parents = sorted({str(PurePosixPath(path).parent) for path, _, _ in batch})
+        roots = sorted({"/" + PurePosixPath(path).parts[1] for path, _, _ in batch})
+
+        if drop:
+            await self.command(["mkdir", "-p", *parents])
         else:
-            path_checked(path)
-        await self.command(["mkdir", "-p", str(PurePosixPath(path).parent)])
-        await self.box.files.write_files(
-            [WriteEntry(path=path, data=body, mode=444, owner="root", group="root")]
-        )
-        actual = await download_binary(self.box, path, file.blob.size)
-        if digest(actual) != file.blob.sha256 or len(actual) != file.blob.size:
-            raise RuntimeFault("materialization_integrity")
-        await self.command(["chmod", "-R", "a-w", "/" + PurePosixPath(path).parts[1]])
-        self._materialized.add(path)
+            ancestors = sorted(
+                {
+                    str(parent)
+                    for path, _, _ in batch
+                    for parent in PurePosixPath(path).parents
+                    if len(parent.parts) >= 2
+                },
+                key=lambda p: (len(PurePosixPath(p).parts), p),
+            )
+            steps = [
+                f"if [ -d {shlex.quote(d)} ] && [ ! -L {shlex.quote(d)} ]; "
+                f"then chmod u+w {shlex.quote(d)}; fi"
+                for d in ancestors
+            ]
+            steps.append(shlex.join(["mkdir", "-p", *parents]))
+            steps.append(shlex.join(["rm", "-f", *(path for path, _, _ in batch)]))
+            await self._run_shell(" && ".join(steps))
+
+        owner_kwargs = {"owner": "root", "group": "root"} if drop else {}
+        entries = [
+            WriteEntry(path=path, data=body, mode=444, **owner_kwargs) for path, body, _ in batch
+        ]
+        verified = False
+        try:
+            await self.box.files.write_files(entries)
+            for path, _, file in batch:
+                actual = await download_binary(self.box, path, file.blob.size)
+                if digest(actual) != file.blob.sha256 or len(actual) != file.blob.size:
+                    raise RuntimeFault("materialization_integrity")
+            verified = True
+        finally:
+            if verified:
+                await self.command(["chmod", "-R", "a-w", *roots])
+            elif not drop:
+                with suppress(Exception):
+                    await self.command(["chmod", "-R", "a-w", *roots])
+        self._materialized.update(path for path, _, _ in batch)
 
     async def execute(self, mapping, args, call_id, limits):
         if self.sealed:

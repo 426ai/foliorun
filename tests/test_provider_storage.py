@@ -144,27 +144,41 @@ async def test_sdk_create_receives_exact_image_without_default_business_config(c
         await session.destroy()
 
 
+def _split_shell_chain(text: str) -> list[list[str]]:
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&")
+    lexer.whitespace_split = True
+    parts: list[list[str]] = [[]]
+    for token in lexer:
+        if token == "&&":
+            parts.append([])
+        else:
+            parts[-1].append(token)
+    return [part for part in parts if part]
+
+
 async def test_image_protocol_verification_is_explicit_and_prepare_reads_no_manifest(case):
-    commands = []
+    raw_commands = []
 
     async def command(text, opts):
-        commands.append(shlex.split(text))
+        raw_commands.append(text)
         return SimpleNamespace(error=None, exit_code=0, text="")
 
     box = SimpleNamespace(id="fictional", commands=SimpleNamespace(run=command))
     session = adapter.OpenSandboxSession(box)
     await session.prepare({"/skills/fictional/SKILL.md": None}, case.store, case.profile)
-    assert ["chown", "app:app", "/output", "/workspace"] in commands
-    assert ["rm", "-rf", "/skills/fictional"] in commands
-    assert ["rm", "-rf", "/skills"] not in commands
-    assert ["chmod", "0555", "/skills"] in commands
+    assert len(raw_commands) == 1
+    steps = _split_shell_chain(raw_commands[0])
+    assert ["chown", "app:app", "/output", "/workspace"] in steps
+    assert ["rm", "-rf", "/skills/fictional"] in steps
+    assert ["rm", "-rf", "/skills"] not in steps
+    assert ["chmod", "0555", "/skills"] in steps
     with pytest.raises(RuntimeFault, match="sandbox_seal_binding_required"):
         await session.seal(["/output/fictional"], case.profile.limits)
 
-    replace_commands = []
+    replace_raw_commands = []
 
     async def replace_command(text, opts):
-        replace_commands.append(shlex.split(text))
+        replace_raw_commands.append(text)
         return SimpleNamespace(error=None, exit_code=0, text="")
 
     replace_session = adapter.OpenSandboxSession(
@@ -172,7 +186,8 @@ async def test_image_protocol_verification_is_explicit_and_prepare_reads_no_mani
         skills_mode="replace",
     )
     await replace_session.prepare({"/skills/fictional/SKILL.md": None}, case.store, case.profile)
-    assert ["rm", "-rf", "/skills"] in replace_commands
+    assert len(replace_raw_commands) == 1
+    assert ["rm", "-rf", "/skills"] in _split_shell_chain(replace_raw_commands[0])
 
 
 @pytest.mark.parametrize(
