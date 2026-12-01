@@ -160,10 +160,12 @@ class PosixSandboxHarness:
         *,
         preinstalled_skills: dict[str, bytes] | None = None,
         cap_drop: bool = False,
+        foreign_owned: set[str] | None = None,
     ):
         self.base = base.resolve()
         self.base.mkdir(parents=True, exist_ok=True)
         self.cap_drop = cap_drop
+        self.foreign_owned: set[str] = set(foreign_owned or ())
         self.commands: list[tuple[bool, list[str]]] = []
         self.raw_commands: list[str] = []
         self.write_entries: list[adapter.WriteEntry] = []
@@ -244,19 +246,70 @@ class PosixSandboxHarness:
         lexer.whitespace_split = True
         tokens = list(lexer)
         segments: list[list[str]] = [[]]
-        if_depth = 0
+        depth = 0
         for tok in tokens:
-            if tok == "if":
-                if_depth += 1
-            elif tok == "fi" and if_depth > 0:
-                if_depth -= 1
-            if tok == "&&" and if_depth == 0:
+            if tok in {"if", "for"}:
+                depth += 1
+            elif tok in {"fi", "done"} and depth > 0:
+                depth -= 1
+            if tok == "&&" and depth == 0:
                 segments.append([])
             else:
                 segments[-1].append(tok)
         return [seg for seg in segments if seg]
 
+    def _is_foreign_owned(self, vpath: str) -> bool:
+        return vpath in self.foreign_owned
+
     def _run_root_step(self, inner: list[str]):
+        # Handle POSIX `for <var> in <items...>; do <body>; done`.
+        if inner and inner[0] == "for":
+            var = inner[1]
+            assert inner[2] == "in"
+            do_idx = inner.index("do")
+            done_idx = len(inner) - 1 - inner[::-1].index("done")
+            items = [t for t in inner[3:do_idx] if t != ";"]
+            body_text = " ".join(inner[do_idx + 1 : done_idx])
+            if var == "_d" and "/output" in items and "/workspace" in items:
+                for vpath in items:
+                    local = self.map_path(vpath)
+                    if self._is_foreign_owned(vpath):
+                        # Foreign-owned dir (e.g. app:app 0755 under root CapEff=0):
+                        # not owned (-O is false) and not writable (-w is false) -> rmdir & mkdir.
+                        try:
+                            local.rmdir()
+                        except OSError:
+                            return SimpleNamespace(error=None, exit_code=1, text="")
+                        local.mkdir(mode=0o755)
+                        self.foreign_owned.discard(vpath)
+                        self.commands.append((False, ["rmdir", vpath]))
+                        self.commands.append((False, ["mkdir", "-m", "0755", vpath]))
+                    else:
+                        res = self._run_root_step(["chmod", "0755", vpath])
+                        if res.exit_code != 0:
+                            return res
+                return SimpleNamespace(error=None, exit_code=0, text="")
+            for vpath in items:
+                local = self.map_path(vpath)
+                if "chmod -R u+w" in body_text:
+                    if local.is_dir() and not local.is_symlink():
+                        res = self._run_root_step(["chmod", "-R", "u+w", vpath])
+                        if res.exit_code != 0:
+                            return res
+                elif "chmod u+w" in body_text:
+                    if local.is_dir() and not local.is_symlink():
+                        res = self._run_root_step(["chmod", "u+w", vpath])
+                        if res.exit_code != 0:
+                            return res
+                elif "chmod a-w" in body_text:
+                    if local.exists() and not local.is_symlink():
+                        res = self._run_root_step(["chmod", "a-w", vpath])
+                        if res.exit_code != 0:
+                            return res
+                else:
+                    raise AssertionError(f"Unexpected for-loop body: {body_text}")
+            return SimpleNamespace(error=None, exit_code=0, text="")
+
         # Handle conditional unlock guard:
         # if [ -d <path> ] && [ ! -L <path> ]; then chmod [-R] u+w <path>; fi
         if inner and inner[0] == "if":
@@ -334,25 +387,45 @@ class PosixSandboxHarness:
                     if local.exists():
                         items = [*sorted(local.rglob("*"), reverse=True), local]
                         for item in items:
+                            rel_vpath = "/" + item.relative_to(self.base).as_posix()
+                            if self.cap_drop and self._is_foreign_owned(rel_vpath):
+                                return SimpleNamespace(error=None, exit_code=1, text="")
                             if not item.is_symlink():
                                 os.chmod(item, item.stat().st_mode & ~0o222)
+                return SimpleNamespace(error=None, exit_code=0, text="")
+            if inner[1] == "a-w":
+                for vpath in inner[2:]:
+                    if self.cap_drop and self._is_foreign_owned(vpath):
+                        return SimpleNamespace(error=None, exit_code=1, text="")
+                    local = self.map_path(vpath)
+                    if not local.exists():
+                        return SimpleNamespace(error=None, exit_code=1, text="")
+                    if not local.is_symlink():
+                        os.chmod(local, local.stat().st_mode & ~0o222)
                 return SimpleNamespace(error=None, exit_code=0, text="")
             if inner[1] == "-R" and inner[2] == "u+w":
                 for vpath in inner[3:]:
                     local = self.map_path(vpath)
                     if local.exists():
                         for item in [local, *sorted(local.rglob("*"))]:
+                            rel_vpath = "/" + item.relative_to(self.base).as_posix()
+                            if self.cap_drop and self._is_foreign_owned(rel_vpath):
+                                return SimpleNamespace(error=None, exit_code=1, text="")
                             if not item.is_symlink():
                                 os.chmod(item, item.stat().st_mode | 0o200)
                 return SimpleNamespace(error=None, exit_code=0, text="")
             if inner[1] == "u+w":
                 for vpath in inner[2:]:
+                    if self.cap_drop and self._is_foreign_owned(vpath):
+                        return SimpleNamespace(error=None, exit_code=1, text="")
                     local = self.map_path(vpath)
                     if local.exists() and not local.is_symlink():
                         os.chmod(local, local.stat().st_mode | 0o200)
                 return SimpleNamespace(error=None, exit_code=0, text="")
             mode = int(inner[1], 8)
             for vpath in inner[2:]:
+                if self.cap_drop and self._is_foreign_owned(vpath):
+                    return SimpleNamespace(error=None, exit_code=1, text="")
                 local = self.map_path(vpath)
                 os.chmod(local, mode)
             return SimpleNamespace(error=None, exit_code=0, text="")
@@ -406,7 +479,7 @@ class PosixSandboxHarness:
         segments = self._split_top_level_and(text)
         if len(segments) > 1 or (
             segments
-            and segments[0][0] in {"mkdir", "chown", "rm", "chmod", "seal-output", "if"}
+            and segments[0][0] in {"mkdir", "chown", "rm", "chmod", "seal-output", "if", "for"}
         ):
             res = SimpleNamespace(error=None, exit_code=0, text="")
             for seg in segments:

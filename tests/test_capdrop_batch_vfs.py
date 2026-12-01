@@ -675,3 +675,118 @@ async def test_sdk_filesystem_adapter_batch_upload_single_http_request(
         assert meta["group"] == expected_group
     if user_isolation == "none":
         assert all("chown" not in c and "runuser" not in c for c in commands_seen)
+
+
+async def test_capdrop_mixed_ownership_preinstalled_skill_untouched_and_new_skill_executes(
+    case, tmp_path
+):
+    """Foreign-owned preinstalled skills must not block single-UID VFS skill execution."""
+    harness = PosixSandboxHarness(
+        tmp_path / "mixed-owner",
+        preinstalled_skills={"docx/SKILL.md": BASE_DOCX_SKILL},
+        cap_drop=True,
+        foreign_owned={"/skills/docx", "/skills/docx/SKILL.md"},
+    )
+    try:
+        session = adapter.OpenSandboxSession(
+            harness.sdk_box("mixed-owner-box"), user_isolation="none", skills_mode="merge"
+        )
+        script_path = "/skills/custom-skill/scripts/run.py"
+        script_body = b'import json\nprint(json.dumps({"files": []}))\n'
+        skill_md = b"---\nname: custom-skill\ndescription: Synthetic.\n---\nBody.\n"
+        refs = {
+            "/skills/custom-skill/SKILL.md": _input_file(
+                case.store.scope, "/skills/custom-skill/SKILL.md", skill_md
+            ),
+            script_path: _input_file(case.store.scope, script_path, script_body),
+        }
+        await session.prepare(refs, case.store, case.profile)
+        await session.materialize_many(
+            [
+                ("/skills/custom-skill/SKILL.md", skill_md, refs["/skills/custom-skill/SKILL.md"]),
+                (script_path, script_body, refs[script_path]),
+            ]
+        )
+        # Preinstalled foreign-owned skill stayed read-only and untouched; new skill executes.
+        assert harness.map_path("/skills/docx/SKILL.md").read_bytes() == BASE_DOCX_SKILL
+        assert (harness.map_path("/skills/docx/SKILL.md").stat().st_mode & 0o222) == 0
+        assert (harness.map_path(script_path).stat().st_mode & 0o222) == 0
+        assert (harness.map_path("/skills/custom-skill/scripts").stat().st_mode & 0o222) == 0
+        assert (harness.map_path("/skills").stat().st_mode & 0o222) == 0
+        res = await session.execute(SandboxCommand(script=script_path), {}, "mixed-call", Limits())
+        assert res == {"kind": "json", "value": {"files": []}}
+    finally:
+        _restore_writable_tree(tmp_path / "mixed-owner")
+
+
+async def test_capdrop_replaces_foreign_owned_empty_output_and_workspace_dirs(case, tmp_path):
+    """Images built with `chown app:app /output /workspace` work under CapEff=0 if empty."""
+    box_dir = tmp_path / "foreign-work"
+    (box_dir / "output").mkdir(parents=True)
+    (box_dir / "workspace").mkdir(parents=True)
+    harness = PosixSandboxHarness(
+        box_dir,
+        cap_drop=True,
+        foreign_owned={"/output", "/workspace"},
+    )
+    try:
+        session = adapter.OpenSandboxSession(harness.sdk_box("foreign-dirs"), user_isolation="none")
+        await session.prepare({"/documents/doc.txt": None}, case.store, case.profile)
+        assert "/output" not in harness.foreign_owned
+        assert "/workspace" not in harness.foreign_owned
+        assert ["rmdir", "/output"] in [cmd for _, cmd in harness.commands]
+        assert ["rmdir", "/workspace"] in [cmd for _, cmd in harness.commands]
+
+        # Non-empty foreign-owned /output fails closed rather than proceeding unwritable.
+        (box_dir / "output" / "stale.txt").write_bytes(b"occupied")
+        harness.foreign_owned.add("/output")
+        with pytest.raises(RuntimeFault, match="^sandbox_command_failed$"):
+            await session.prepare({"/documents/doc.txt": None}, case.store, case.profile)
+    finally:
+        _restore_writable_tree(box_dir)
+
+
+@pytest.mark.parametrize("user_isolation", ["runuser", "none", "auto"])
+async def test_deep_nested_batch_chunks_shell_commands_below_arg_limit(
+    case, tmp_path, user_isolation
+):
+    """Deeply nested 60+ file batches stay under _MAX_SHELL_COMMAND_BYTES and upload in 1 batch."""
+    cap_drop = user_isolation in {"none", "auto"}
+    harness = PosixSandboxHarness(tmp_path / f"deep-{user_isolation}", cap_drop=cap_drop)
+    try:
+        session = adapter.OpenSandboxSession(
+            harness.sdk_box(f"deep-{user_isolation}"), user_isolation=user_isolation
+        )
+        # 60 deeply nested ~264-char paths (within default Limits.files=64) plus 100 skill roots.
+        seg = "segment_" + "a" * 30
+        deep_files = {}
+        for i in range(60):
+            p = (
+                f"/skills/deep-nested-skill/assets/{seg}_{i:02d}/"
+                f"{seg}_l2/{seg}_l3/{seg}_l4/{seg}_l5/item_{i:02d}.txt"
+            )
+            assert len(p) > 220
+            deep_files[p] = f"synthetic-{i}".encode()
+        refs = {p: _input_file(case.store.scope, p, b) for p, b in deep_files.items()}
+        # Also test prepare() with many long top-level skill names to exercise prepare chunking.
+        prepare_catalog = dict(refs)
+        for j in range(400):
+            sk = f"/skills/synthetic-long-skill-directory-name-{j:04d}-{'x' * 80}/SKILL.md"
+            prepare_catalog[sk] = None
+
+        await session.prepare(prepare_catalog, case.store, case.profile)
+        await session.materialize_many([(p, deep_files[p], refs[p]) for p in deep_files])
+
+        # Every shell command sent to execd stays safely below 64 KiB (Linux E2BIG is 128 KiB).
+        assert harness.raw_commands
+        max_seen = max(len(cmd.encode("utf-8")) for cmd in harness.raw_commands)
+        assert max_seen <= adapter._MAX_SHELL_COMMAND_BYTES
+        # All 60 files still uploaded in a SINGLE multipart write_files batch!
+        assert len(harness.write_batches) == 1
+        assert len(harness.write_batches[0]) == 60
+        for p, body in deep_files.items():
+            assert harness.map_path(p).read_bytes() == body
+            assert (harness.map_path(p).stat().st_mode & 0o222) == 0
+    finally:
+        _restore_writable_tree(tmp_path / f"deep-{user_isolation}")
+

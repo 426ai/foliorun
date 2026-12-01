@@ -33,6 +33,9 @@ from ..contracts import (
 UserIsolation = Literal["runuser", "none", "auto"]
 _USER_ISOLATION_MODES = {"runuser", "none", "auto"}
 
+# Stay well below Linux's 128 KiB single-argument limit (MAX_ARG_STRLEN) on 4 KiB pages.
+_MAX_SHELL_COMMAND_BYTES = 64 * 1024
+
 # Linux CapEff bits needed for chown app:app, DAC override on 0555 dirs, and runuser -u app:
 # CAP_CHOWN (0) | CAP_DAC_OVERRIDE (1) | CAP_SETGID (6) | CAP_SETUID (7) == 0xC3.
 _CAP_PROBE_SCRIPT = (
@@ -48,6 +51,91 @@ _CAP_PROBE_SCRIPT = (
     "    pass\n"
     "print('runuser' if (os.geteuid() == 0 and (cap & 0xC3) == 0xC3) else 'none')\n"
 )
+
+
+def _chunk_shell_argv(
+    prefix: list[str],
+    items: list[str],
+    *,
+    max_bytes: int = _MAX_SHELL_COMMAND_BYTES,
+) -> list[str]:
+    """Pack `shlex.join(prefix + chunk)` commands within `max_bytes` UTF-8 bytes each."""
+    if not items:
+        return []
+    commands: list[str] = []
+    base = shlex.join(prefix)
+    base_len = len(base.encode("utf-8"))
+    current: list[str] = []
+    current_len = base_len
+    for item in items:
+        quoted = shlex.quote(item)
+        added = 1 + len(quoted.encode("utf-8"))
+        if current and current_len + added > max_bytes:
+            commands.append(f"{base} {' '.join(current)}")
+            current = [quoted]
+            current_len = base_len + added
+        else:
+            current.append(quoted)
+            current_len += added
+    if current:
+        commands.append(f"{base} {' '.join(current)}")
+    return commands
+
+
+def _chunk_shell_loop(
+    items: list[str],
+    body: str,
+    *,
+    var: str = "_p",
+    max_bytes: int = _MAX_SHELL_COMMAND_BYTES,
+) -> list[str]:
+    """Pack POSIX `for <var> in ...; do <body>; done` loops within `max_bytes` UTF-8 bytes."""
+    if not items:
+        return []
+    head = f"for {var} in "
+    tail = f"; do {body}; done"
+    overhead = len(head.encode("utf-8")) + len(tail.encode("utf-8"))
+    commands: list[str] = []
+    current: list[str] = []
+    current_len = overhead
+    for item in items:
+        quoted = shlex.quote(item)
+        qlen = len(quoted.encode("utf-8"))
+        added = qlen + (1 if current else 0)
+        if current and current_len + added > max_bytes:
+            commands.append(f"{head}{' '.join(current)}{tail}")
+            current = [quoted]
+            current_len = overhead + qlen
+        else:
+            current.append(quoted)
+            current_len += added
+    if current:
+        commands.append(f"{head}{' '.join(current)}{tail}")
+    return commands
+
+
+def _pack_shell_steps(
+    steps: list[str],
+    *,
+    max_bytes: int = _MAX_SHELL_COMMAND_BYTES,
+) -> list[str]:
+    """Combine `&&`-chained steps into as few commands as possible within `max_bytes`."""
+    if not steps:
+        return []
+    packed: list[str] = []
+    current = steps[0]
+    current_len = len(current.encode("utf-8"))
+    for step in steps[1:]:
+        step_len = len(step.encode("utf-8"))
+        if current_len + 4 + step_len <= max_bytes:
+            current = f"{current} && {step}"
+            current_len += 4 + step_len
+        else:
+            packed.append(current)
+            current = step
+            current_len = step_len
+    packed.append(current)
+    return packed
 
 
 @dataclass(frozen=True)
@@ -266,7 +354,7 @@ class OpenSandboxSession:
             path_checked(path)
         return path
 
-    def _prepare_shell_command(self, files, *, drop_privileges: bool) -> str:
+    def _prepare_shell_commands(self, files, *, drop_privileges: bool) -> list[str]:
         for path in files:
             self._validate_materialize_path(path)
         skill_roots = sorted(
@@ -287,48 +375,70 @@ class OpenSandboxSession:
                 steps.append(shlex.join(["rm", "-rf", "/skills"]))
             elif skill_roots:
                 # Merge by top-level Skill directory so unoverridden image Skills remain readable.
-                steps.append(shlex.join(["rm", "-rf", *skill_roots]))
+                steps.extend(_chunk_shell_argv(["rm", "-rf"], skill_roots))
         else:
-            steps.append(shlex.join(["chmod", "0755", "/output", "/workspace"]))
+            # Ensure /output and /workspace are writable by the effective UID without CAP_FOWNER:
+            # chmod when owned by euid; if owned by another UID (e.g. image built with chown app)
+            # and not writable, replace the empty directory under writable '/'.
+            steps.append(
+                'for _d in /output /workspace; do '
+                'if [ -O "$_d" ] && [ ! -L "$_d" ]; then chmod 0755 "$_d" || exit 1; '
+                'elif [ ! -w "$_d" ]; then '
+                '(cd / && rmdir "$_d" && mkdir -m 0755 "$_d") || exit 1; '
+                "fi; done"
+            )
             if self.skills_mode == "replace":
-                q = shlex.quote("/skills")
-                steps.append(f"if [ -d {q} ] && [ ! -L {q} ]; then chmod -R u+w {q}; fi")
+                steps.extend(
+                    _chunk_shell_loop(
+                        ["/skills"],
+                        'if [ -d "$_p" ] && [ ! -L "$_p" ]; then chmod -R u+w "$_p" || exit 1; fi',
+                    )
+                )
                 steps.append(shlex.join(["rm", "-rf", "/skills"]))
             elif skill_roots:
-                q_skills = shlex.quote("/skills")
-                steps.append(
-                    f"if [ -d {q_skills} ] && [ ! -L {q_skills} ]; then chmod u+w {q_skills}; fi"
-                )
-                for sr in skill_roots:
-                    q_sr = shlex.quote(sr)
-                    steps.append(
-                        f"if [ -d {q_sr} ] && [ ! -L {q_sr} ]; then chmod -R u+w {q_sr}; fi"
+                steps.extend(
+                    _chunk_shell_loop(
+                        ["/skills"],
+                        'if [ -d "$_p" ] && [ ! -L "$_p" ]; then chmod u+w "$_p" || exit 1; fi',
                     )
-                steps.append(shlex.join(["rm", "-rf", *skill_roots]))
+                )
+                steps.extend(
+                    _chunk_shell_loop(
+                        skill_roots,
+                        'if [ -d "$_p" ] && [ ! -L "$_p" ]; then chmod -R u+w "$_p" || exit 1; fi',
+                    )
+                )
+                steps.extend(_chunk_shell_argv(["rm", "-rf"], skill_roots))
         if roots:
-            steps.append(shlex.join(["mkdir", "-p", *roots]))
-            steps.append(shlex.join(["chmod", "0555", *roots]))
-        return " && ".join(steps)
+            steps.extend(_chunk_shell_argv(["mkdir", "-p"], roots))
+            steps.extend(_chunk_shell_argv(["chmod", "0555"], roots))
+        return _pack_shell_steps(steps)
 
     async def prepare(self, files, store, profile):
         if self._drop_privileges is not None:
-            cmd = self._prepare_shell_command(files, drop_privileges=self._drop_privileges)
-            await self._run_shell(cmd)
+            for cmd in self._prepare_shell_commands(files, drop_privileges=self._drop_privileges):
+                await self._run_shell(cmd)
             return
-        runuser_cmd = self._prepare_shell_command(files, drop_privileges=True)
-        capdrop_cmd = self._prepare_shell_command(files, drop_privileges=False)
-        probe = shlex.join(["python", "-I", "-c", _CAP_PROBE_SCRIPT])
-        combined = (
-            f"_foliorun_mode=$({probe}) || exit 1; "
-            f'if [ "$_foliorun_mode" = "runuser" ]; then {runuser_cmd}; '
-            f'elif [ "$_foliorun_mode" = "none" ]; then {capdrop_cmd}; '
-            f"else exit 1; fi && printf '%s\\n' \"$_foliorun_mode\""
-        )
-        text = await self._run_shell(combined)
-        mode = text.strip()
-        if mode not in {"runuser", "none"}:
-            raise RuntimeFault("sandbox_command_failed")
-        self._drop_privileges = mode == "runuser"
+        runuser_cmds = self._prepare_shell_commands(files, drop_privileges=True)
+        capdrop_cmds = self._prepare_shell_commands(files, drop_privileges=False)
+        if len(runuser_cmds) == 1 and len(capdrop_cmds) == 1:
+            probe = shlex.join(["python", "-I", "-c", _CAP_PROBE_SCRIPT])
+            combined = (
+                f"_foliorun_mode=$({probe}) || exit 1; "
+                f'if [ "$_foliorun_mode" = "runuser" ]; then {runuser_cmds[0]}; '
+                f'elif [ "$_foliorun_mode" = "none" ]; then {capdrop_cmds[0]}; '
+                f"else exit 1; fi && printf '%s\\n' \"$_foliorun_mode\""
+            )
+            if len(combined.encode("utf-8")) <= _MAX_SHELL_COMMAND_BYTES:
+                text = await self._run_shell(combined)
+                mode = text.strip()
+                if mode not in {"runuser", "none"}:
+                    raise RuntimeFault("sandbox_command_failed")
+                self._drop_privileges = mode == "runuser"
+                return
+        drop = await self._detect_user_isolation()
+        for cmd in runuser_cmds if drop else capdrop_cmds:
+            await self._run_shell(cmd)
 
     async def materialize(self, path, body, file):
         await self.materialize_many([(path, body, file)])
@@ -350,9 +460,11 @@ class OpenSandboxSession:
 
         parents = sorted({str(PurePosixPath(path).parent) for path, _, _ in batch})
         roots = sorted({"/" + PurePosixPath(path).parts[1] for path, _, _ in batch})
+        ancestors: list[str] = []
 
         if drop:
-            await self.command(["mkdir", "-p", *parents])
+            for cmd in _chunk_shell_argv(["mkdir", "-p"], parents):
+                await self._run_shell(cmd)
         else:
             ancestors = sorted(
                 {
@@ -364,13 +476,15 @@ class OpenSandboxSession:
                 key=lambda p: (len(PurePosixPath(p).parts), p),
             )
             steps = [
-                f"if [ -d {shlex.quote(d)} ] && [ ! -L {shlex.quote(d)} ]; "
-                f"then chmod u+w {shlex.quote(d)}; fi"
-                for d in ancestors
+                *_chunk_shell_loop(
+                    ancestors,
+                    'if [ -d "$_p" ] && [ ! -L "$_p" ]; then chmod u+w "$_p" || exit 1; fi',
+                ),
+                *_chunk_shell_argv(["mkdir", "-p"], parents),
+                *_chunk_shell_argv(["rm", "-f"], [path for path, _, _ in batch]),
             ]
-            steps.append(shlex.join(["mkdir", "-p", *parents]))
-            steps.append(shlex.join(["rm", "-f", *(path for path, _, _ in batch)]))
-            await self._run_shell(" && ".join(steps))
+            for cmd in _pack_shell_steps(steps):
+                await self._run_shell(cmd)
 
         owner_kwargs = {"owner": "root", "group": "root"} if drop else {}
         entries = [
@@ -386,10 +500,24 @@ class OpenSandboxSession:
             verified = True
         finally:
             if verified:
-                await self.command(["chmod", "-R", "a-w", *roots])
+                if drop:
+                    for cmd in _chunk_shell_argv(["chmod", "-R", "a-w"], roots):
+                        await self._run_shell(cmd)
+                else:
+                    # Re-lock only uploaded files and unlocked/created ancestors (deepest-first)
+                    # so unoverridden preinstalled image Skills owned by another UID are untouched.
+                    lock_targets = [*(path for path, _, _ in batch), *reversed(ancestors)]
+                    for cmd in _chunk_shell_argv(["chmod", "a-w"], lock_targets):
+                        await self._run_shell(cmd)
             elif not drop:
+                lock_targets = [*(path for path, _, _ in batch), *reversed(ancestors)]
+                cleanup_cmds = _chunk_shell_loop(
+                    lock_targets,
+                    'if [ -e "$_p" ] && [ ! -L "$_p" ]; then chmod a-w "$_p"; fi',
+                )
                 with suppress(Exception):
-                    await self.command(["chmod", "-R", "a-w", *roots])
+                    for cmd in cleanup_cmds:
+                        await self._run_shell(cmd)
         self._materialized.update(path for path, _, _ in batch)
 
     async def execute(self, mapping, args, call_id, limits):

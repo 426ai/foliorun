@@ -69,7 +69,10 @@ probe `/proc/self/status` `CapEff` and `euid` inside `prepare()`): this omits
 `chown`, `runuser`, and upload owner/group metadata while preserving `0555`/`0444`
 read-only modes, canonical path validation, `skill_script_checked`, and SHA-256
 verification. Because same-UID processes without user switching can still `chmod`
-files they own, pair `user_isolation="none"` with container-level isolation. By
+files they own, pair `user_isolation="none"` with container-level isolation,
+ensure `/output` and `/workspace` are writable by the container's effective UID
+(or empty directories under a writable `/` that `prepare()` can recreate), and
+use a `seal_argv` that does not require `chown`. By
 default (`skills_mode="merge"`), `prepare()` replaces only top-level
 `/skills/<skill-name>` directories present in the VFS so unoverridden image
 Skills remain available to `discover_skills`, `stat_file` and `read_file`;
