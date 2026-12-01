@@ -369,10 +369,16 @@ in host clients, not in the profile, prompt, VFS, sandbox or logs.
 `Profile.image` is required and passed unchanged to the OpenSandbox SDK. Use
 references your service accepts; prefer an immutable, reviewed digest when you
 need reproducibility. The reference does not itself attest to image contents.
-Use compatible root bootstrap, an `app` user, Python for output inspection,
-approved tool programs and a trusted sealer; an arbitrary image is not a tool
-environment. `verify_image=` lets the host check image-specific assets.
-The DOCX example supplies its own Skill-manifest verifier.
+By default (`user_isolation="runuser"`), the adapter uses compatible root
+bootstrap with an `app` user (`chown app:app` and `runuser -u app --`), Python
+for output inspection, approved tool programs and a trusted sealer; an arbitrary
+image is not a tool environment. For capability-dropped (`--cap-drop=ALL`,
+`CapEff=0`) or single-UID containers without `CAP_CHOWN`/`CAP_SETUID`, pass
+`user_isolation="none"` (or `"auto"` to detect Linux capabilities during
+`prepare()`): this skips `chown`/`runuser` while preserving `0555`/`0444`
+read-only boundaries, path checks, `skill_script_checked`, and host-side SHA-256
+verification on batched VFS uploads. `verify_image=` lets the host check
+image-specific assets. The DOCX example supplies its own Skill-manifest verifier.
 
 [`examples/client.py`](examples/client.py) assembles the worker with an
 OpenAI-compatible model chosen by the host **as one example**, not a core
