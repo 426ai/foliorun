@@ -151,6 +151,7 @@ class OpenSandboxWorkspaceBackend:
         self._sandbox_id: str | None = None
         self._hydrated_ro_hashes: dict[str, str] = {}
         self._hydrated_work_hashes: dict[str, str] = {}
+        self._locked_ro_dirs: set[str] = set()
         self.killed: bool = False
 
     @property
@@ -200,6 +201,28 @@ class OpenSandboxWorkspaceBackend:
             )
         return self._sandbox_id
 
+    @staticmethod
+    def _ro_ancestor_dirs(path: str) -> list[str]:
+        """Return RO directories from partition root down to ``path``'s parent."""
+        p = PurePosixPath(path)
+        if str(p).startswith(f"{WORK_BASE_ROOT}/"):
+            root = PurePosixPath(WORK_BASE_ROOT)
+        elif str(p).startswith("/skills/"):
+            root = PurePosixPath("/skills")
+        elif str(p).startswith("/project/"):
+            root = PurePosixPath("/project")
+        else:
+            return []
+        dirs: list[str] = []
+        cur = p.parent
+        while cur != PurePosixPath("/"):
+            dirs.append(str(cur))
+            if cur == root:
+                break
+            cur = cur.parent
+        dirs.reverse()
+        return dirs
+
     async def hydrate(
         self,
         *,
@@ -216,8 +239,11 @@ class OpenSandboxWorkspaceBackend:
         write_entries: list[Any] = []
         parent_dirs: set[str] = set()
         ro_paths_to_lock: list[str] = []
+        ro_dirs_needed: set[str] = set()
+        pending_ro_hashes: dict[str, str] = {}
+        pending_work_hashes: dict[str, str] = {}
 
-        # 1. Read-only partitions: /work/.base, /skills, /project (mode=444, incremental).
+        # 1. Read-only partitions: /work/.base, /skills, /project (mode=444 + dir mode=555).
         for ro_map in (base_files, skill_files, project_files):
             for raw_path, raw_bytes in sorted(ro_map.items()):
                 norm = normalize_vfs_path(raw_path)
@@ -226,12 +252,14 @@ class OpenSandboxWorkspaceBackend:
                     continue
                 parent = str(PurePosixPath(norm).parent)
                 parent_dirs.add(parent)
+                ro_dirs_needed.update(self._ro_ancestor_dirs(norm))
                 write_entries.append(WriteEntry(path=norm, data=raw_bytes, mode=444))
                 ro_paths_to_lock.append(norm)
-                self._hydrated_ro_hashes[norm] = digest
+                pending_ro_hashes[norm] = digest
 
         # 2. Writable /work/ partition (mode=644, synced whenever host /work changed).
         stale_work = sorted(set(self._hydrated_work_hashes) - set(work_files))
+        work_targets_to_write: list[str] = []
         for raw_path, raw_bytes in sorted(work_files.items()):
             norm = normalize_vfs_path(raw_path)
             if not norm.startswith("/work/") or is_work_base_path(norm):
@@ -241,15 +269,34 @@ class OpenSandboxWorkspaceBackend:
                 continue
             parent = str(PurePosixPath(norm).parent)
             parent_dirs.add(parent)
+            work_targets_to_write.append(norm)
             write_entries.append(WriteEntry(path=norm, data=raw_bytes, mode=644))
-            self._hydrated_work_hashes[norm] = digest
+            pending_work_hashes[norm] = digest
 
-        if stale_work:
-            rm_res = await self._box.commands.run(shlex.join(["rm", "-f", "--", *stale_work]))
+        # Remove stale /work files and any retired directory/file path conflicts before mkdir/write.
+        paths_to_clear: set[str] = set(stale_work)
+        for target in work_targets_to_write:
+            paths_to_clear.add(target)
+        if paths_to_clear:
+            rm_res = await self._box.commands.run(
+                shlex.join(["rm", "-rf", "--", *sorted(paths_to_clear)])
+            )
             if rm_res.error or rm_res.exit_code not in (None, 0):
-                raise WorkspaceSandboxError("hydrate_failed", "Failed removing stale /work files")
+                raise WorkspaceSandboxError("hydrate_failed", "Failed clearing stale /work paths")
             for p in stale_work:
                 self._hydrated_work_hashes.pop(p, None)
+
+        # Temporarily unlock any previously 0555-locked RO ancestor dirs shallowest-first.
+        dirs_to_unlock = sorted(
+            self._locked_ro_dirs & ro_dirs_needed, key=lambda d: (d.count("/"), d)
+        )
+        if dirs_to_unlock:
+            unlock_res = await self._box.commands.run(
+                shlex.join(["chmod", "0755", *dirs_to_unlock])
+            )
+            if unlock_res.error or unlock_res.exit_code not in (None, 0):
+                raise WorkspaceSandboxError("hydrate_failed", "Failed unlocking RO dirs for sync")
+            self._locked_ro_dirs.difference_update(dirs_to_unlock)
 
         if parent_dirs:
             mk_res = await self._box.commands.run(shlex.join(["mkdir", "-p", *sorted(parent_dirs)]))
@@ -265,6 +312,23 @@ class OpenSandboxWorkspaceBackend:
             )
             if lock_res.error or lock_res.exit_code not in (None, 0):
                 raise WorkspaceSandboxError("hydrate_failed", "Failed locking RO paths to 0444")
+
+        # Lock RO directories (deepest-first) to 0555 so model code cannot unlink/replace RO files.
+        dirs_to_lock = sorted(
+            ro_dirs_needed | {WORK_BASE_ROOT, "/skills", "/project"},
+            key=lambda d: (-d.count("/"), d),
+        )
+        if dirs_to_lock and (ro_paths_to_lock or not self._locked_ro_dirs):
+            dir_lock_res = await self._box.commands.run(
+                shlex.join(["chmod", "0555", *dirs_to_lock])
+            )
+            if dir_lock_res.error or dir_lock_res.exit_code not in (None, 0):
+                raise WorkspaceSandboxError("hydrate_failed", "Failed locking RO dirs to 0555")
+            self._locked_ro_dirs.update(dirs_to_lock)
+
+        # Publish hydration cache hashes ONLY after directory setup, writes, and chmod succeed.
+        self._hydrated_ro_hashes.update(pending_ro_hashes)
+        self._hydrated_work_hashes.update(pending_work_hashes)
 
     async def _run_command(
         self,

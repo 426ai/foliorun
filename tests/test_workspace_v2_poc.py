@@ -846,3 +846,149 @@ async def test_opensandbox_workspace_backend_hardening_and_harvest_guards():
         await backend.destroy()
         assert fake_box.kill.await_count == 1
         assert fake_box.close.await_count == 1
+
+
+async def test_commit_always_revalidates_gates_after_failed_edit():
+    """With converge_on_gate_pass=False, commit() must re-run gates and never trust stale passes."""
+
+    def gate(vfs: WorkspaceVFS, audit) -> GateResult:
+        data = vfs.work_host_path("/work/report.txt").read_text(encoding="utf-8")
+        return GateResult(passed=("VALID" in data), gate_name="valid_marker")
+
+    def good_skill(ctx, args):
+        ctx.vfs.write_work_bytes("/work/report.txt", "VALID")
+        return {"ok": True}
+
+    def broken_skill(ctx, args):
+        ctx.vfs.write_work_bytes("/work/report.txt", "CORRUPTED_PARTIAL")
+        raise RuntimeError("mid_write_crash")
+
+    skills = SkillMount(
+        handlers=[
+            HostSkillHandler(path="/skills/demo/good.py", handler=good_skill),
+            HostSkillHandler(path="/skills/demo/broken.py", handler=broken_skill),
+        ]
+    )
+    vfs = WorkspaceVFS(skill_mount=skills, initial_work_files={"/work/report.txt": "INIT"})
+    committed: list[bytes] = []
+
+    async def commit_hook(v: WorkspaceVFS, audit) -> CommitResult:
+        committed.append(await v.read_bytes("/work/report.txt"))
+        return CommitResult(committed=True)
+
+    async with WorkspaceRuntime(
+        vfs, gates=[gate], commit_hook=commit_hook, converge_on_gate_pass=False
+    ) as rt:
+        r1 = await rt.run(mode="skill", script="/skills/demo/good.py")
+        assert r1["gate_passed"] is True
+        r2 = await rt.run(mode="skill", script="/skills/demo/broken.py")
+        assert r2["ok"] is False
+        # Even though last_gate_results had a pass from r1, commit() MUST re-run gates and fail!
+        with pytest.raises(WorkspaceGateError, match="gate_not_passed"):
+            await rt.commit()
+        assert committed == []
+
+
+async def test_sync_back_directory_to_file_replacement_and_atomic_seed(tmp_path: Path):
+    """Sync-back and reset_to_base handle dir<->file swaps; failed seed preserves existing edits."""
+    work_dir = tmp_path / "reused_work"
+    with WorkspaceVFS(
+        work_dir=work_dir, initial_work_files={"/work/draft/section.txt": "baseline"}
+    ) as vfs:
+        # Replace directory /work/draft/ with regular file /work/draft via sync-back
+        diff = vfs.apply_sync_back(
+            {"/work/draft": b"now-a-file"},
+            max_file_bytes=4096,
+            max_total_bytes=8192,
+            max_files=10,
+        )
+        assert diff.added == ("/work/draft",)
+        assert diff.deleted == ("/work/draft/section.txt",)
+        assert await vfs.read_bytes("/work/draft") == b"now-a-file"
+
+        # Reset back to /work/.base restores /work/draft/section.txt cleanly
+        vfs.reset_to_base()
+        assert await vfs.read_bytes("/work/draft/section.txt") == b"baseline"
+
+        # Modify file, then attempt conflicting re-seed: existing edit MUST remain intact!
+        vfs.write_work_bytes("/work/draft/section.txt", b"unsaved-user-edit")
+        with pytest.raises(WorkspaceAccessError, match="base_snapshot_immutable"):
+            vfs.seed_work({"/work/other.txt": b"new", "/work/draft/section.txt": b"overwrite"})
+        assert await vfs.read_bytes("/work/draft/section.txt") == b"unsaved-user-edit"
+        assert not (work_dir / "other.txt").exists()
+
+
+async def test_multibyte_utf8_4096_boundary_and_regex_pagination_budget():
+    """UTF-8 crossing byte 4096 is valid text; regex pagination stays within output budget."""
+    text_crossing_4096 = ("a" * 4095) + "你好世界_BOUNDARY_TOKEN\n" + "你好世界_BOUNDARY_TOKEN_2\n"
+    mount = MemoryProjectMount({"/project/utf8_boundary.txt": text_crossing_4096})
+
+    async with WorkspaceRuntime(WorkspaceVFS(project_mount=mount), max_output_chars=450) as rt:
+        read_res = await rt.read("/project/utf8_boundary.txt")
+        assert read_res["ok"] is True
+
+        rx_res = await rt.search(
+            r"BOUNDARY_TOKEN(?:_2)?", path="/project", max_matches=1, regex=True
+        )
+        assert rx_res["ok"] is True
+        assert rx_res["total_matches"] == 2
+        assert rx_res["has_more"] is True
+        assert "regex=True" in rx_res["hint"]
+        assert len(json.dumps(rx_res, ensure_ascii=False)) <= 450
+
+        # Oversized regex query rejected cleanly
+        too_long = await rt.search("a" * 600, path="/project", regex=True)
+        assert too_long["ok"] is False
+        assert too_long["error"] == "query_too_long"
+
+
+async def test_opensandbox_backend_locks_ro_dirs_and_rolls_back_failed_hydrate():
+    """RO parent dirs must be locked 0555; failed mkdir must NOT poison hydration cache hashes."""
+    commands_seen: list[str] = []
+    fail_mkdir = True
+
+    async def _fake_run(cmd: str, opts=None):
+        nonlocal fail_mkdir
+        commands_seen.append(cmd)
+        if fail_mkdir and cmd.startswith("mkdir -p") and "/skills/demo" in cmd:
+            fail_mkdir = False
+            return SimpleNamespace(error="disk_busy", exit_code=1, text="")
+        return SimpleNamespace(error=None, exit_code=0, text="ok")
+
+    written_entries: list = []
+    fake_box = SimpleNamespace(
+        id="osbx-retry-1",
+        commands=SimpleNamespace(run=AsyncMock(side_effect=_fake_run)),
+        files=SimpleNamespace(
+            write_files=AsyncMock(side_effect=lambda entries: written_entries.extend(entries)),
+        ),
+        kill=AsyncMock(),
+        close=AsyncMock(),
+    )
+    cfg = OpenSandboxConfig(endpoint="http://127.0.0.1:28098", api_key="k", image="fictional:v2")
+    backend = OpenSandboxWorkspaceBackend(cfg)
+
+    with patch("opensandbox.sandbox.Sandbox.create", AsyncMock(return_value=fake_box)):
+        await backend.start()
+        from foliorun.workspace import WorkspaceSandboxError
+
+        # First hydrate fails during mkdir -> caches MUST stay empty!
+        with pytest.raises(WorkspaceSandboxError, match="hydrate_failed"):
+            await backend.hydrate(
+                work_files={"/work/a.txt": b"1"},
+                base_files={"/work/.base/a.txt": b"0"},
+                skill_files={"/skills/demo/SKILL.md": b"guide"},
+                project_files={"/project/spec.txt": b"spec"},
+            )
+        assert written_entries == []
+
+        # Retry succeeds -> writes all files AND locks RO parent directories with chmod 0555!
+        await backend.hydrate(
+            work_files={"/work/a.txt": b"1"},
+            base_files={"/work/.base/a.txt": b"0"},
+            skill_files={"/skills/demo/SKILL.md": b"guide"},
+            project_files={"/project/spec.txt": b"spec"},
+        )
+        assert len(written_entries) == 4
+        assert any("chmod 0555" in cmd and "/skills/demo" in cmd for cmd in commands_seen)
+        assert any("chmod 0555" in cmd and "/work/.base" in cmd for cmd in commands_seen)

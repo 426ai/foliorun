@@ -550,3 +550,129 @@ def test_duplicate_call_guard_unit_and_temporal_symbols():
     assert DurableSandboxTurnReceipt is not None
     assert DurableSandboxActivities is not None
     assert DurableSandboxTurnWorkflow is not None
+
+
+async def test_fast_lane_sends_inline_vision_image_attachments_as_binary_content():
+    """Fast Lane must load inline vision PNG/JPEG/WEBP bytes into BinaryContent prompts."""
+    from pydantic_ai import BinaryContent
+
+    store = MemoryStagingStore()
+    img_bytes = b"\x89PNG\r\n\x1a\nsynthetic-png-bytes"
+    att, _ = store.put_staging(
+        tenant_id="t1",
+        session_id="s1",
+        filename="diagram.png",
+        data=img_bytes,
+        media_type="image/png",
+    )
+    ctx = TurnContext(
+        tenant_id="t1",
+        user_id="u1",
+        session_id="s1",
+        message="How many boxes?",
+        attachments=[att],
+    )
+    observed_user_parts: list = []
+
+    async def _vision_stream(messages: list[ModelMessage], info: AgentInfo):
+        for msg in messages:
+            for part in getattr(msg, "parts", ()):
+                if getattr(part, "part_kind", None) == "user-prompt":
+                    observed_user_parts.append(part.content)
+        yield "I see 3 synthetic boxes."
+
+    class _Plugin(ChatAppPlugin):
+        app_id = "vision-app"
+
+        def build_instructions(self, ctx: TurnContext, *, lane: Lane) -> str:
+            return "vision"
+
+        def build_toolsets(self, ctx: TurnContext, *, lane: Lane):
+            return ()
+
+        async def on_turn_complete(self, raw_reply: str, ctx: TurnContext):
+            return raw_reply, None, ()
+
+    rt = ChatRuntime(store=store)
+    res = await rt.run_turn(ctx, _Plugin(), FunctionModel(stream_function=_vision_stream))
+    assert res.lane == Lane.FAST
+    assert res.reply == "I see 3 synthetic boxes."
+    assert len(observed_user_parts) == 1
+    content = observed_user_parts[0]
+    assert isinstance(content, (list, tuple))
+    binaries = [item for item in content if isinstance(item, BinaryContent)]
+    assert len(binaries) == 1
+    assert binaries[0].data == img_bytes
+    assert binaries[0].media_type == "image/png"
+
+
+def test_thinking_filter_handles_long_attributed_think_tag_across_chunks():
+    flt = ThinkingStreamFilter()
+    segments = []
+    for chunk in ['<think mode="analysis_deep_v2', '">internal thought</think>Visible answer']:
+        segments.extend(flt.feed(chunk))
+    segments.extend(flt.flush())
+    assert "".join(s.text for s in segments if s.kind == "thinking") == "internal thought"
+    assert "".join(s.text for s in segments if s.kind == "text") == "Visible answer"
+
+
+async def test_decoupled_run_manager_immediate_cancel_and_terminal_event_preservation():
+    # 1. Cancel immediately after start() before event loop yields -> entry.done must become True
+    mgr = DecoupledRunManager(max_buffered_events=3)
+    rid = uuid4()
+
+    async def never_runs(publish):
+        publish({"type": "SHOULD_NOT_RUN"})
+
+    entry = mgr.start(rid, never_runs)
+    assert mgr.cancel(rid) is True
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert entry.done is True
+    assert entry.finished_monotonic is not None
+
+    # 2. Buffer overflow must still preserve terminal RUN_FINISHED event for reconnecting clients
+    rid2 = uuid4()
+
+    async def noisy_runner(publish):
+        for idx in range(5):
+            publish({"type": "TEXT_DELTA", "delta": f"c{idx}"})
+        publish({"type": "RUN_FINISHED"})
+
+    entry2 = mgr.start(rid2, noisy_runner)
+    assert entry2.task is not None
+    await entry2.task
+    assert entry2.buffer_truncated is True
+    replayed = [ev async for ev in mgr.subscribe(rid2)]
+    assert replayed[-1]["type"] == "RUN_FINISHED"
+
+
+def test_artifact_gc_retries_failed_blob_deletion_on_next_sweep():
+    class _FlakyBackend(MemoryBlobBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_next_delete = True
+
+        def delete(self, key: str) -> None:
+            if self.fail_next_delete:
+                self.fail_next_delete = False
+                raise RuntimeError("transient_s3_error")
+            super().delete(key)
+
+    backend = _FlakyBackend()
+    store = ThreeTierArtifactStore(backend=backend, default_ttl_seconds=60)
+    gc = ArtifactGC(store)
+    t0 = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    att, _ = store.put_staging(
+        tenant_id="t1", session_id="s1", filename="doc.txt", data=b"retry-me", now=t0
+    )
+
+    with pytest.raises(RuntimeError, match="transient_s3_error"):
+        gc.sweep(now=t0 + timedelta(seconds=120))
+    assert backend.exists(att.object_key)
+    assert att.object_key in store.pending_blob_deletions
+
+    report = gc.sweep(now=t0 + timedelta(seconds=180))
+    assert report.physical_blobs_deleted == 1
+    assert not backend.exists(att.object_key)
+    assert store.pending_blob_deletions == set()

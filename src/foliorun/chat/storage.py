@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import mimetypes
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
@@ -235,6 +236,8 @@ class ThreeTierArtifactStore:
     business_assets: dict[str, BusinessAssetRef] = field(default_factory=dict)
     dedup_hits: int = 0
     physical_uploads: int = 0
+    pending_blob_deletions: set[str] = field(default_factory=set)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
     def _staging_blob_key(self, tenant_id: str, digest: str) -> str:
         return f"staging/{tenant_id}/blobs/{digest}"
@@ -275,41 +278,44 @@ class ThreeTierArtifactStore:
         digest = sha256_hex(data)
         key = self._staging_blob_key(tenant_id, digest)
 
-        deduplicated = self.backend.exists(key)
-        if deduplicated:
-            self.dedup_hits += 1
-        else:
-            self.backend.put_bytes(key, data, content_type=resolved_type)
-            self.physical_uploads += 1
+        with self._lock:
+            deduplicated = self.backend.exists(key)
+            if deduplicated:
+                self.dedup_hits += 1
+            else:
+                self.backend.put_bytes(key, data, content_type=resolved_type)
+                self.physical_uploads += 1
+            self.pending_blob_deletions.discard(key)
 
-        ts = now or datetime.now(UTC)
-        ttl = self.default_ttl_seconds if ttl_seconds is None else ttl_seconds
-        expires_at = ts + timedelta(seconds=ttl)
-        artifact = FileAttachment(
-            artifact_id=uuid4(),
-            filename=clean_name,
-            media_type=resolved_type,
-            sha256=digest,
-            byte_size=len(data),
-            object_key=key,
-            tier=StorageTier.SESSION_STAGING,
-            source=source,
-            expires_at=expires_at,
-        )
-        self.staging_records[artifact.artifact_id] = StagingRecord(
-            artifact=artifact,
-            tenant_id=tenant_id,
-            session_id=session_id,
-            created_at=ts,
-            expires_at=expires_at,
-        )
-        return artifact, deduplicated
+            ts = now or datetime.now(UTC)
+            ttl = self.default_ttl_seconds if ttl_seconds is None else ttl_seconds
+            expires_at = ts + timedelta(seconds=ttl)
+            artifact = FileAttachment(
+                artifact_id=uuid4(),
+                filename=clean_name,
+                media_type=resolved_type,
+                sha256=digest,
+                byte_size=len(data),
+                object_key=key,
+                tier=StorageTier.SESSION_STAGING,
+                source=source,
+                expires_at=expires_at,
+            )
+            self.staging_records[artifact.artifact_id] = StagingRecord(
+                artifact=artifact,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                created_at=ts,
+                expires_at=expires_at,
+            )
+            return artifact, deduplicated
 
     def read_staging_bytes(self, artifact_id: UUID) -> bytes:
-        rec = self.staging_records.get(artifact_id)
-        if rec is None or rec.deleted:
-            raise FileNotFoundError(f"Staging artifact not found: {artifact_id}")
-        return self.backend.get_bytes(rec.artifact.object_key)
+        with self._lock:
+            rec = self.staging_records.get(artifact_id)
+            if rec is None or rec.deleted:
+                raise FileNotFoundError(f"Staging artifact not found: {artifact_id}")
+            return self.backend.get_bytes(rec.artifact.object_key)
 
     def put_business_asset(
         self,
@@ -348,10 +354,11 @@ class ThreeTierArtifactStore:
         """Mark all Tier-2 staging rows of a session as expired (for session delete / GC tests)."""
         ts = before or (datetime.now(UTC) - timedelta(seconds=1))
         count = 0
-        for rec in self.staging_records.values():
-            if rec.session_id == session_id and not rec.deleted:
-                rec.expires_at = ts
-                count += 1
+        with self._lock:
+            for rec in self.staging_records.values():
+                if rec.session_id == session_id and not rec.deleted:
+                    rec.expires_at = ts
+                    count += 1
         return count
 
 
@@ -381,37 +388,49 @@ class ArtifactGC:
         cutoff = now or datetime.now(UTC)
         expired_ids: list[UUID] = []
         candidate_keys: set[str] = set()
-
-        for artifact_id, rec in self.store.staging_records.items():
-            if rec.deleted:
-                continue
-            if rec.expires_at <= cutoff:
-                rec.deleted = True
-                expired_ids.append(artifact_id)
-                candidate_keys.add(rec.artifact.object_key)
-
-        live_ref_keys: set[str] = {
-            rec.artifact.object_key
-            for rec in self.store.staging_records.values()
-            if not rec.deleted
-        }
-
         deleted_blob_keys: list[str] = []
         retained = 0
-        for key in sorted(candidate_keys):
-            if not key.startswith("staging/"):
-                continue
-            if key in live_ref_keys:
-                retained += 1
-                continue
-            self.store.backend.delete(key)
-            deleted_blob_keys.append(key)
+
+        with self.store._lock:
+            for artifact_id, rec in self.store.staging_records.items():
+                if rec.deleted:
+                    continue
+                if rec.expires_at <= cutoff:
+                    rec.deleted = True
+                    expired_ids.append(artifact_id)
+                    candidate_keys.add(rec.artifact.object_key)
+
+            # Retry any previously failed physical blob deletions alongside new candidates.
+            candidate_keys.update(self.store.pending_blob_deletions)
+
+            live_ref_keys: set[str] = {
+                rec.artifact.object_key
+                for rec in self.store.staging_records.values()
+                if not rec.deleted
+            }
+
+            for key in sorted(candidate_keys):
+                if not key.startswith("staging/"):
+                    self.store.pending_blob_deletions.discard(key)
+                    continue
+                if key in live_ref_keys:
+                    self.store.pending_blob_deletions.discard(key)
+                    retained += 1
+                    continue
+                self.store.pending_blob_deletions.add(key)
+
+            for key in sorted(list(self.store.pending_blob_deletions)):
+                self.store.backend.delete(key)
+                self.store.pending_blob_deletions.discard(key)
+                deleted_blob_keys.append(key)
+
+            business_untouched = len(self.store.business_assets)
 
         return GCReport(
             swept_at=cutoff,
             expired_records_deleted=len(expired_ids),
             physical_blobs_deleted=len(deleted_blob_keys),
             physical_blobs_retained_by_live_refs=retained,
-            business_assets_untouched=len(self.store.business_assets),
+            business_assets_untouched=business_untouched,
             deleted_blob_keys=tuple(deleted_blob_keys),
         )

@@ -479,22 +479,86 @@ class WorkspaceVFS:
             raise WorkspaceAccessError("path_traversal", f"Work path escapes root: {rel}")
         return resolved
 
+    def _check_path_prefix_conflicts(self, rel_paths: Sequence[str]) -> None:
+        """Reject batches where one path is a parent directory prefix of another."""
+        sorted_rels = sorted(set(rel_paths))
+        for prev, curr in zip(sorted_rels, sorted_rels[1:], strict=False):
+            if curr.startswith(prev + "/"):
+                raise WorkspaceAccessError(
+                    "path_conflict",
+                    f"Conflicting file and directory paths: /work/{prev} vs /work/{curr}",
+                )
+
+    def _prune_empty_work_dirs(self) -> None:
+        """Remove empty directories under /work/ (never removing /work itself or /work/.base)."""
+        for dp, dirnames, filenames in os.walk(self.work_dir, topdown=False, followlinks=False):
+            dp_path = Path(dp)
+            if dp_path == self.work_dir or dp_path == self.base_dir:
+                continue
+            if dp_path.is_relative_to(self.base_dir):
+                continue
+            try:
+                if not any(dp_path.iterdir()):
+                    dp_path.rmdir()
+            except OSError:
+                pass
+
+    def _clear_path_conflicts_for_write(self, rel: str) -> None:
+        """Remove any conflicting file ancestor or retired directory before writing ``rel``."""
+        parts = PurePosixPath(rel).parts
+        cur = self.work_dir
+        for part in parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise WorkspaceAccessError(
+                    "symlink_forbidden", f"Symlink forbidden in /work: {rel}"
+                )
+            if cur.is_file():
+                cur.unlink()
+        target = cur / parts[-1]
+        if target.is_symlink():
+            raise WorkspaceAccessError("symlink_forbidden", f"Symlink forbidden in /work: {rel}")
+        if target.is_dir():
+            if target == self.base_dir or target.is_relative_to(self.base_dir):
+                raise WorkspaceAccessError(
+                    "base_snapshot_immutable", f"Cannot overwrite baseline dir: /work/{rel}"
+                )
+            shutil.rmtree(target)
+
     def seed_work(self, files: Mapping[str, bytes | str]) -> list[str]:
         """Seed initial working files into /work/ and record immutable /work/.base/ snapshots."""
-        seeded: list[str] = []
+        # Pre-validate the ENTIRE batch before writing anything so a collision never
+        # clobbers existing working edits in a reused host directory.
+        prepared: list[tuple[str, bytes]] = []
+        seen_rels: set[str] = set()
         for raw_path, body in files.items():
             rel = self._work_rel(raw_path, allow_base=False)
-            data = body.encode("utf-8") if isinstance(body, str) else bytes(body)
-            work_fp = self._resolve_work_host_path(rel)
-            work_fp.parent.mkdir(parents=True, exist_ok=True)
-            work_fp.write_bytes(data)
-
+            if rel in seen_rels:
+                raise WorkspaceAccessError(
+                    "duplicate_seed_path",
+                    f"Duplicate normalized seed path: /work/{rel}",
+                )
+            seen_rels.add(rel)
             base_fp = self.base_dir / rel
             if base_fp.exists():
                 raise WorkspaceAccessError(
                     "base_snapshot_immutable",
                     f"Baseline snapshot already exists for /work/{rel}",
                 )
+            # Validate target path safety before mutating filesystem.
+            self._resolve_work_host_path(rel)
+            data = body.encode("utf-8") if isinstance(body, str) else bytes(body)
+            prepared.append((rel, data))
+        self._check_path_prefix_conflicts([rel for rel, _ in prepared])
+
+        seeded: list[str] = []
+        for rel, data in prepared:
+            self._clear_path_conflicts_for_write(rel)
+            work_fp = self._resolve_work_host_path(rel)
+            work_fp.parent.mkdir(parents=True, exist_ok=True)
+            work_fp.write_bytes(data)
+
+            base_fp = self.base_dir / rel
             base_fp.parent.mkdir(parents=True, exist_ok=True)
             base_fp.write_bytes(data)
             try:
@@ -515,6 +579,7 @@ class WorkspaceVFS:
         """Write a file inside /work/ (rejects /project, /skills, and /work/.base)."""
         rel = self._work_rel(path, allow_base=False)
         raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        self._clear_path_conflicts_for_write(rel)
         target = self._resolve_work_host_path(rel)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
@@ -614,9 +679,10 @@ class WorkspaceVFS:
             self.write_work_bytes(vfs_path, base_fp.read_bytes())
             return [vfs_path]
 
-        # Remove all non-.base files first, then restore every .base file.
+        # Remove all non-.base files and empty dirs first, then restore every .base file.
         for live_path in list(self.iter_work_files(include_base=False)):
             self.delete_work_file(live_path)
+        self._prune_empty_work_dirs()
         for vfs_path in sorted(self._base_hashes):
             rel = vfs_path[len("/work/") :]
             self.write_work_bytes(vfs_path, (self.base_dir / rel).read_bytes())
@@ -660,9 +726,12 @@ class WorkspaceVFS:
                 )
             normalized[norm] = data
 
+        self._check_path_prefix_conflicts([p[len("/work/") :] for p in normalized])
+
         existing = set(self.iter_work_files(include_base=False))
         for removed in sorted(existing - set(normalized)):
             self.delete_work_file(removed)
+        self._prune_empty_work_dirs()
         for vfs_path, data in sorted(normalized.items()):
             self.write_work_bytes(vfs_path, data)
         self.verify_base_integrity()

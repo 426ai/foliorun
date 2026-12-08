@@ -222,10 +222,27 @@ class ThinkingStreamFilter:
     """Incremental parser splitting ``<think>...</think>`` tags from visible assistant text."""
 
     _MAX_TAG_PREFIX = 16
+    _MAX_ATTR_TAG_PREFIX = 256
 
     def __init__(self) -> None:
         self._in_think = False
         self._buf = ""
+
+    @classmethod
+    def _is_incomplete_tag_prefix(cls, tail: str, *, in_think: bool) -> bool:
+        if ">" in tail:
+            return False
+        low = tail.lower()
+        target = "</think" if in_think else "<think"
+        if len(low) <= len(target):
+            return target.startswith(low)
+        if not low.startswith(target):
+            return False
+        # After '<think' / '</think', only whitespace (or attributes for opening tag) before '>'.
+        next_ch = low[len(target)]
+        if in_think:
+            return next_ch.isspace() and len(tail) < cls._MAX_TAG_PREFIX
+        return next_ch.isspace() and len(tail) < cls._MAX_ATTR_TAG_PREFIX
 
     def feed(self, chunk: str) -> list[ThinkSegment]:
         if not chunk:
@@ -243,7 +260,7 @@ class ThinkingStreamFilter:
                     self._in_think = True
                     continue
                 lt = self._buf.rfind("<")
-                if lt != -1 and len(self._buf) - lt < self._MAX_TAG_PREFIX:
+                if lt != -1 and self._is_incomplete_tag_prefix(self._buf[lt:], in_think=False):
                     emit = self._buf[:lt]
                     if emit:
                         out.append(ThinkSegment("text", emit))
@@ -262,7 +279,7 @@ class ThinkingStreamFilter:
                     self._in_think = False
                     continue
                 lt = self._buf.rfind("<")
-                if lt != -1 and len(self._buf) - lt < self._MAX_TAG_PREFIX:
+                if lt != -1 and self._is_incomplete_tag_prefix(self._buf[lt:], in_think=True):
                     emit = self._buf[:lt]
                     if emit:
                         out.append(ThinkSegment("thinking", emit))
@@ -292,7 +309,17 @@ class ManagedRun:
     events: list[Any] = field(default_factory=list)
     subscribers: set[asyncio.Queue[Any | None]] = field(default_factory=set)
     done: bool = False
+    buffer_truncated: bool = False
     finished_monotonic: float | None = None
+
+
+_TERMINAL_EVENT_TYPES = frozenset({"RUN_FINISHED", "RUN_ERROR"})
+
+
+def _is_terminal_event(event: Any) -> bool:
+    if isinstance(event, dict):
+        return str(event.get("type") or "") in _TERMINAL_EVENT_TYPES
+    return str(getattr(event, "type", "") or "") in _TERMINAL_EVENT_TYPES
 
 
 class DecoupledRunManager:
@@ -341,8 +368,21 @@ class DecoupledRunManager:
         def _publish(event: Any) -> None:
             if len(entry.events) < self._max_buffered:
                 entry.events.append(event)
+            else:
+                entry.buffer_truncated = True
+                if _is_terminal_event(event) and self._max_buffered >= 1:
+                    # Preserve terminal events even when the replay buffer is full.
+                    entry.events[-1] = event
             for q in tuple(entry.subscribers):
                 q.put_nowait(event)
+
+        def _finalize(_task: asyncio.Task[None] | None = None) -> None:
+            if entry.done:
+                return
+            entry.done = True
+            entry.finished_monotonic = time.monotonic()
+            for q in tuple(entry.subscribers):
+                q.put_nowait(None)
 
         async def _wrapper() -> None:
             try:
@@ -351,12 +391,10 @@ class DecoupledRunManager:
                 logger.debug("foliorun.chat background run cancelled run_id=%s", rid)
                 raise
             finally:
-                entry.done = True
-                entry.finished_monotonic = time.monotonic()
-                for q in tuple(entry.subscribers):
-                    q.put_nowait(None)
+                _finalize()
 
         entry.task = asyncio.create_task(_wrapper(), name=f"foliorun-chat-{rid.hex[:8]}")
+        entry.task.add_done_callback(_finalize)
         return entry
 
     async def subscribe(self, run_id: UUID, *, after_index: int = 0) -> AsyncIterator[Any]:

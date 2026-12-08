@@ -623,9 +623,11 @@ class WorkspaceRuntime:
         """Atomically commit validated /work/ outputs via CommitHook (fail closed)."""
         self.vfs.verify_base_integrity()
         if self.gates:
-            if not self.audit.last_gate_results:
-                await self.evaluate_gates()
-            if not all(r.passed for r in self.audit.last_gate_results):
+            # Always re-evaluate all registered gates against the live /work/ tree
+            # so failed sandbox commands, direct host edits, or newly added gates
+            # can never slip past stale cached gate results.
+            results = await self.evaluate_gates()
+            if not all(r.passed for r in results):
                 raise WorkspaceGateError(
                     "gate_not_passed",
                     "Cannot commit workspace: one or more deterministic GateHooks failed",

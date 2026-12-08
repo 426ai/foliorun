@@ -16,7 +16,7 @@ from .agui import strip_thinking_tags
 from .contracts import Lane, SandboxTelemetry, TurnContext, TurnResult
 from .errors import SandboxError
 from .plugin import ChatAppPlugin, ContextContribution, ContextProvider
-from .router import ExecutionRouter
+from .router import ExecutionRouter, is_inline_vision_image
 from .sandbox import OpenSandboxConfig, SafeSandboxWorkspace
 from .storage import MemoryStagingStore, StagingStoreProtocol
 
@@ -259,6 +259,22 @@ class ChatRuntime:
                     ctx.metadata.update(meta)
         return instructions_parts, toolsets
 
+    async def _build_fast_lane_prompt(self, ctx: TurnContext) -> Any:
+        """Build multimodal prompt for Fast Lane inline vision images when user_prompt is None."""
+        inline_images = [att for att in ctx.attachments if is_inline_vision_image(att)]
+        if not inline_images:
+            return ctx.message
+        from pydantic_ai import BinaryContent
+
+        parts: list[Any] = []
+        if ctx.message:
+            parts.append(ctx.message)
+        for att in inline_images:
+            raw = await asyncio.to_thread(self.store.read_staging_bytes, att.artifact_id)
+            media = (att.media_type or "image/png").split(";", 1)[0].strip().lower()
+            parts.append(BinaryContent(data=raw, media_type=media))
+        return parts
+
     async def run_turn(
         self,
         ctx: TurnContext,
@@ -308,12 +324,15 @@ class ChatRuntime:
         telemetry = SandboxTelemetry(lane=lane)
         captured_messages: tuple[Any, ...] = ()
         if lane == Lane.FAST:
+            effective_prompt = (
+                await self._build_fast_lane_prompt(ctx) if user_prompt is None else user_prompt
+            )
             raw_reply, agent_ms, captured_messages = await self._run_agent(
                 ctx=ctx,
                 plugin=plugin,
                 model=model,
                 lane=Lane.FAST,
-                user_prompt=user_prompt,
+                user_prompt=effective_prompt,
                 message_history=message_history,
                 extra_instructions="\n\n".join(provider_instructions),
                 extra_toolsets=tuple(provider_toolsets),

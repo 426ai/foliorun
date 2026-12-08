@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import codecs
 import json
 import re
 from collections.abc import Sequence
@@ -11,6 +13,8 @@ from typing import Any
 from .vfs import MountEntry, WorkspaceVFS, normalize_vfs_path
 
 DEFAULT_MAX_OUTPUT_CHARS = 3_000
+MAX_REGEX_QUERY_CHARS = 512
+DEFAULT_SEARCH_TIMEOUT_SECONDS = 5.0
 
 _TOC_LEADER_RE = re.compile(r"(?:\.{3,}|…{2,}|·{3,}|-{4,})\s*\d+\s*$")
 _TOC_TRAILING_PAGE_RE = re.compile(
@@ -47,7 +51,7 @@ _BINARY_EXTENSIONS = frozenset(
 
 
 def is_probably_binary(path: str, raw: bytes) -> bool:
-    """Detect binary payloads without crashing UTF-8 readers."""
+    """Detect binary payloads without misclassifying UTF-8 chars straddling the sample boundary."""
     lower = path.lower()
     for ext in _BINARY_EXTENSIONS:
         if lower.endswith(ext):
@@ -55,8 +59,9 @@ def is_probably_binary(path: str, raw: bytes) -> bool:
     sample = raw[:4096]
     if b"\x00" in sample:
         return True
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
     try:
-        sample.decode("utf-8")
+        decoder.decode(sample, final=(len(raw) <= len(sample)))
     except UnicodeDecodeError:
         return True
     return False
@@ -212,6 +217,101 @@ def _make_snippet(line: str, terms: Sequence[str], *, max_len: int = 200) -> str
     return f"{prefix}{stripped[start:end]}{suffix}"
 
 
+def _scan_text_lines(
+    entry_path: str,
+    text: str,
+    *,
+    pattern: re.Pattern[str] | None,
+    tokens: list[str],
+    lower_tokens: list[str],
+    lower_query: str,
+) -> list[_ScoredMatch]:
+    """CPU-bound line scanner executed in a worker thread when running regex search."""
+    lines = text.splitlines()
+    in_toc_section = False
+    toc_lines_remaining = 0
+    found: list[_ScoredMatch] = []
+
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if _TOC_HEADING_RE.match(stripped):
+            in_toc_section = True
+            toc_lines_remaining = 80
+        elif in_toc_section:
+            if stripped.startswith("#") and not _TOC_HEADING_RE.match(stripped):
+                in_toc_section = False
+                toc_lines_remaining = 0
+            elif toc_lines_remaining > 0:
+                toc_lines_remaining -= 1
+            else:
+                in_toc_section = False
+
+        if not stripped:
+            continue
+
+        toc_like = is_toc_like_line(line, in_toc_section=in_toc_section)
+
+        if pattern is not None:
+            m = pattern.search(line)
+            if m is None:
+                continue
+            score = 1000 + (0 if toc_like else 500)
+            snippet = _make_snippet(line, [m.group(0)])
+            found.append(
+                _ScoredMatch(
+                    score=score,
+                    path=entry_path,
+                    line=idx,
+                    snippet=snippet,
+                    matched_terms=(m.group(0),),
+                    all_terms_matched=True,
+                    toc_like=toc_like,
+                )
+            )
+            continue
+
+        lower_line = line.casefold()
+        matched = [
+            tok for tok, ltok in zip(tokens, lower_tokens, strict=True) if ltok in lower_line
+        ]
+        if not matched:
+            continue
+
+        all_on_line = len(matched) == len(tokens)
+        all_in_window = all_on_line
+        if not all_on_line and len(tokens) > 1:
+            window_parts = [lower_line]
+            if idx < len(lines):
+                window_parts.append(lines[idx].casefold())
+            window_text = " ".join(window_parts)
+            all_in_window = all(ltok in window_text for ltok in lower_tokens)
+
+        if all_on_line:
+            tier_score = 2000
+        elif all_in_window:
+            tier_score = 1400
+        else:
+            tier_score = int(600 * (len(matched) / len(tokens)))
+
+        body_bonus = 0 if toc_like else 500
+        exact_bonus = 100 if (len(tokens) > 1 and lower_query in lower_line) else 0
+        density_bonus = min(80, sum(lower_line.count(lt) for lt in lower_tokens) * 10)
+        total_score = tier_score + body_bonus + exact_bonus + density_bonus
+
+        found.append(
+            _ScoredMatch(
+                score=total_score,
+                path=entry_path,
+                line=idx,
+                snippet=_make_snippet(line, matched),
+                matched_terms=tuple(matched),
+                all_terms_matched=all_on_line or all_in_window,
+                toc_like=toc_like,
+            )
+        )
+    return found
+
+
 async def vfs_search(
     vfs: WorkspaceVFS,
     query: str,
@@ -221,6 +321,7 @@ async def vfs_search(
     max_matches: int = 12,
     regex: bool = False,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    timeout_seconds: float = DEFAULT_SEARCH_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Smart multi-term (or regex) search with body-over-TOC ranking and exact pagination."""
     if not isinstance(query, str) or not query.strip():
@@ -232,13 +333,18 @@ async def vfs_search(
     pattern: re.Pattern[str] | None = None
     tokens: list[str] = []
     if regex:
+        if len(query) > MAX_REGEX_QUERY_CHARS:
+            return {
+                "ok": False,
+                "error": "query_too_long",
+                "message": f"Regex query exceeds {MAX_REGEX_QUERY_CHARS} characters",
+            }
         try:
             pattern = re.compile(query, re.IGNORECASE)
         except re.error as exc:
-            return {"ok": False, "error": "invalid_regex", "message": str(exc)}
+            return {"ok": False, "error": "invalid_regex", "message": str(exc)[:200]}
     else:
         tokens = [tok for tok in re.split(r"\s+", query.strip()) if tok]
-        # Deduplicate tokens preserving order (case-insensitive)
         seen_tok: set[str] = set()
         deduped: list[str] = []
         for tok in tokens:
@@ -254,7 +360,6 @@ async def vfs_search(
                 "message": "Search query must be non-empty",
             }
 
-    # Collect searchable files across the requested root (or all 3 partitions if '/').
     roots = ("/project", "/skills", "/work") if norm_path == "/" else (norm_path,)
     candidate_entries: list[MountEntry] = []
     for root in roots:
@@ -264,6 +369,7 @@ async def vfs_search(
     lower_query = query.strip().casefold()
     lower_tokens = [t.casefold() for t in tokens]
 
+    file_texts: list[tuple[str, str]] = []
     for entry in sorted(candidate_entries, key=lambda e: e.path):
         if entry.kind != "file":
             continue
@@ -273,95 +379,42 @@ async def vfs_search(
             continue
         if is_probably_binary(entry.path, raw):
             continue
-        text = raw.decode("utf-8", errors="replace")
-        lines = text.splitlines()
-        in_toc_section = False
-        toc_lines_remaining = 0
+        file_texts.append((entry.path, raw.decode("utf-8", errors="replace")))
 
-        for idx, line in enumerate(lines, start=1):
-            stripped = line.strip()
-            if _TOC_HEADING_RE.match(stripped):
-                in_toc_section = True
-                toc_lines_remaining = 80
-            elif in_toc_section:
-                if stripped.startswith("#") and not _TOC_HEADING_RE.match(stripped):
-                    in_toc_section = False
-                    toc_lines_remaining = 0
-                elif toc_lines_remaining > 0:
-                    toc_lines_remaining -= 1
-                else:
-                    in_toc_section = False
-
-            if not stripped:
-                continue
-
-            toc_like = is_toc_like_line(line, in_toc_section=in_toc_section)
-
-            if pattern is not None:
-                m = pattern.search(line)
-                if m is None:
-                    continue
-                score = 1000 + (0 if toc_like else 500)
-                snippet = _make_snippet(line, [m.group(0)])
-                scored.append(
-                    _ScoredMatch(
-                        score=score,
-                        path=entry.path,
-                        line=idx,
-                        snippet=snippet,
-                        matched_terms=(m.group(0),),
-                        all_terms_matched=True,
-                        toc_like=toc_like,
-                    )
-                )
-                continue
-
-            lower_line = line.casefold()
-            matched = [
-                tok for tok, ltok in zip(tokens, lower_tokens, strict=True) if ltok in lower_line
-            ]
-            if not matched:
-                continue
-
-            all_on_line = len(matched) == len(tokens)
-            all_in_window = all_on_line
-            if not all_on_line and len(tokens) > 1:
-                window_parts = [lower_line]
-                if idx < len(lines):
-                    window_parts.append(lines[idx].casefold())
-                window_text = " ".join(window_parts)
-                all_in_window = all(ltok in window_text for ltok in lower_tokens)
-
-            if all_on_line:
-                tier_score = 2000
-            elif all_in_window:
-                tier_score = 1400
-            else:
-                tier_score = int(600 * (len(matched) / len(tokens)))
-
-            body_bonus = 0 if toc_like else 500
-            exact_bonus = 100 if (len(tokens) > 1 and lower_query in lower_line) else 0
-            density_bonus = min(80, sum(lower_line.count(lt) for lt in lower_tokens) * 10)
-            total_score = tier_score + body_bonus + exact_bonus + density_bonus
-
-            scored.append(
-                _ScoredMatch(
-                    score=total_score,
-                    path=entry.path,
-                    line=idx,
-                    snippet=_make_snippet(line, matched),
-                    matched_terms=tuple(matched),
-                    all_terms_matched=all_on_line or all_in_window,
-                    toc_like=toc_like,
+    def _scan_all() -> list[_ScoredMatch]:
+        out: list[_ScoredMatch] = []
+        for entry_path, text in file_texts:
+            out.extend(
+                _scan_text_lines(
+                    entry_path,
+                    text,
+                    pattern=pattern,
+                    tokens=tokens,
+                    lower_tokens=lower_tokens,
+                    lower_query=lower_query,
                 )
             )
+        return out
 
-    # Sort descending by score (all-terms + body text first), then deterministically by path/line.
+    if pattern is not None:
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                scored = await asyncio.to_thread(_scan_all)
+        except TimeoutError:
+            return {
+                "ok": False,
+                "error": "search_timeout",
+                "message": "Regex search timed out; simplify the pattern or use keyword search.",
+            }
+    else:
+        scored = _scan_all()
+
     scored.sort(key=lambda item: (-item.score, item.path, item.line))
     total_matches = len(scored)
 
     page_candidates = scored[safe_offset : safe_offset + safe_limit]
     returned: list[dict[str, Any]] = []
+    query_display = query if len(query) <= 200 else f"{query[:199]}…"
 
     def _build_payload(items: list[dict[str, Any]]) -> dict[str, Any]:
         next_off = safe_offset + len(items) if (safe_offset + len(items)) < total_matches else None
@@ -369,15 +422,16 @@ async def vfs_search(
         if total_matches == 0:
             hint = "No matches found. Try broader keywords or inspect files with ls()."
         elif has_more:
+            regex_note = ", regex=True" if regex else ""
             hint = (
                 f"Showing {safe_offset + 1}-{safe_offset + len(items)} of {total_matches} matches. "
-                f"Call search(query={query!r}, path={norm_path!r}, offset={next_off}) for more."
+                f"Pass offset={next_off}{regex_note} to continue."
             )
         else:
             hint = f"Showing all remaining matches ({len(items)} of {total_matches})."
         return {
             "ok": True,
-            "query": query,
+            "query": query_display,
             "path": norm_path,
             "regex": regex,
             "total_matches": total_matches,
@@ -400,14 +454,31 @@ async def vfs_search(
         trial = _build_payload([*returned, entry_dict])
         if _json_len(trial) > max_output_chars:
             if not returned:
-                # Shrink snippet so at least 1 match fits strictly within max_output_chars.
+                # Dynamically shrink snippet until the single-match payload fits strictly.
                 shrunk = dict(entry_dict)
-                shrunk["snippet"] = hit.snippet[:80] + ("…" if len(hit.snippet) > 80 else "")
-                returned.append(shrunk)
+                snip = hit.snippet
+                while snip and _json_len(_build_payload([shrunk])) > max_output_chars:
+                    snip = snip[: max(0, len(snip) // 2)]
+                    shrunk["snippet"] = f"{snip}…" if snip else ""
+                if _json_len(_build_payload([shrunk])) <= max_output_chars:
+                    returned.append(shrunk)
+                else:
+                    return {
+                        "ok": False,
+                        "error": "output_budget_exceeded",
+                        "message": "Search result metadata exceeded max_output_chars.",
+                    }
             break
         returned.append(entry_dict)
 
-    return _build_payload(returned)
+    final_payload = _build_payload(returned)
+    if _json_len(final_payload) > max_output_chars:
+        return {
+            "ok": False,
+            "error": "output_budget_exceeded",
+            "message": "Search response exceeded max_output_chars.",
+        }
+    return final_payload
 
 
 async def vfs_read(
