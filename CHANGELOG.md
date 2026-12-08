@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased (FolioRun v2 Unified Runtime)
+
+- Absorb dual-lane chat runtime into `foliorun.chat` (and top-level exports):
+  `ScopeKind`/`ExecutionScope`, `Lane`, `StorageTier`, `FileAttachment`,
+  `BusinessAssetRef`, `SandboxLimits`, `SandboxTelemetry`, `TurnContext`,
+  `TurnResult`, `ChatAppPlugin`, `ContextProvider`, `PromotionHook`,
+  `MemoryStagingStore`, `ThreeTierArtifactStore`, `ArtifactGC`,
+  `ExecutionRouter`, `ChatRuntime` (`base_providers`, `ToolReturn` `CustomEvent`
+  passthrough, `model_settings`/`retries`/`timeout`, `strip_thinking_tags`),
+  `AGUIEventBridge`, `SafeSandboxWorkspace`, and `foliorun.chat.temporal`.
+- Add `foliorun.workspace` unified three-partition CoW VFS (`/project` lazy RO
+  projection, `/skills` RO mount + host-signed `HostSkillHandler`, `/work` RW
+  copy with immutable `/work/.base` baseline) and 4 universal primitives
+  (`ls`, `search`, `read`, `run`) with `build_workspace_toolset` (zero scope
+  parameter leakage in tool JSON schemas).
+- Add Tier-1 zero-container host-signed skill execution seamlessly escalating to
+  Tier-2 lazy OpenSandbox hydration (`python`/`bash`) with single-container
+  per-task reuse, deny-egress `NetworkPolicy`, `--cap-drop=ALL` compatibility,
+  safe sync-back, unified Layer-3 `GateHook` convergence, atomic `CommitHook`,
+  relaxed safety fuses (`60`/`120`), and `DuplicateCallGuard`.
+- Preserve 100% backward compatibility with all existing v1 APIs and tests.
+
 ## 0.1.1.dev5
 
 - Return a journaled, code-only tool result for `read_file` decoding or text-type

@@ -398,6 +398,34 @@ finite model failure evidence without SDK messages or bodies; tool/path errors
 use `error` and leave `error_detail` null. `NEEDS_REVIEW` requires host
 reconciliation, while `FAILED` does not publish a successful revision.
 
+## FolioRun v2 Unified Runtime (`foliorun.chat` & `foliorun.workspace`)
+
+FolioRun v2 preserves 100% backward compatibility with the v1 `Runtime`/`Executor`
+API while adding two business-agnostic subpackages:
+
+- **`foliorun.chat`**: Absorbs the dual-lane chat runtime (`ChatRuntime`,
+  `ExecutionRouter`, `ChatAppPlugin`, `ContextProvider`, `PromotionHook`,
+  `ExecutionScope`/`ScopeKind`, three-tier storage `ThreeTierArtifactStore` /
+  `MemoryStagingStore` / `ArtifactGC`, AG-UI bridge `AGUIEventBridge` +
+  `ThinkingStreamFilter` + `DecoupledRunManager`, `ToolReturn` custom event
+  passthrough, safe ZIP extraction, and optional Temporal workflows in
+  `foliorun.chat.temporal`).
+- **`foliorun.workspace`**: Provides a unified three-partition Copy-on-Write VFS
+  (`/project` lazy read-only projection, `/skills` read-only skills and
+  host-signed handlers, `/work` RW working copy with immutable `/work/.base`
+  snapshots) exposed through **4 universal primitives** (`ls`, `search`, `read`,
+  `run`) via `WorkspaceRuntime` and `build_workspace_toolset`:
+  - Smart multi-term/regex `search` with body-over-TOC ranking, exact
+    `total_matches`/`next_offset` pagination, and strict `<= 3000`-char output caps.
+  - Tier-1 host-signed `/skills/...` execution (`mode="skill"`, zero containers)
+    with seamless Tier-2 lazy OpenSandbox hydration (`mode="python" | "bash"`,
+    one reused container per task, `NetworkPolicy(default_action="deny")`,
+    `--cap-drop=ALL` compatibility, safe sync-back, and shielded `finally` kill).
+  - Unified Layer-3 deterministic `GateHook` validation (with optional
+    `converge_on_gate_pass=True`), atomic `CommitHook`, full `WorkspaceAudit`
+    metrics, relaxed safety fuses (`request_limit=60`, `tool_calls_limit=120`),
+    and consecutive `DuplicateCallGuard`.
+
 ## License
 
 A license has not been selected. This repository does not grant an open-source
