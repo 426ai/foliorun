@@ -1139,6 +1139,20 @@ async def test_single_file_reset_after_dir_file_swap_and_failed_rm_retry(tmp_pat
         assert await vfs.read_bytes("/work/draft/section.txt") == b"base-section"
         assert await vfs.read_bytes("/work/notes.txt") == b"edited-notes"
 
+    # Non-empty directory blocking single-file restore fails safely unless force=True
+    with WorkspaceVFS(initial_work_files={"/work/doc": "base-doc"}) as vfs2:
+        vfs2.apply_sync_back(
+            {"/work/doc/sub.txt": b"keep-me"},
+            max_file_bytes=4096,
+            max_total_bytes=8192,
+            max_files=10,
+        )
+        with pytest.raises(WorkspaceAccessError, match="path_conflict"):
+            vfs2.reset_to_base("/work/doc")
+        assert await vfs2.read_bytes("/work/doc/sub.txt") == b"keep-me"
+        vfs2.reset_to_base("/work/doc", force=True)
+        assert await vfs2.read_bytes("/work/doc") == b"base-doc"
+
     # Failed rm on deleted /work/obsolete.txt must be retried on next hydrate
     rm_commands: list[str] = []
     fail_rm = False

@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, runtime_checkable
+from uuid import uuid4
 
 from ..chat.contracts import ExecutionScope
 from .errors import WorkspaceAccessError
@@ -581,9 +582,14 @@ class WorkspaceVFS:
         self._validate_single_file_target(self.work_dir, rel, error_code="path_conflict")
         target = self._resolve_work_host_path(rel)
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
-        tmp.write_bytes(raw)
-        os.replace(tmp, target)
+        # Use a short unique temp name so long target filenames never exceed 255-byte FS limits.
+        tmp = target.with_name(f".foliorun.{uuid4().hex[:12]}.tmp")
+        try:
+            tmp.write_bytes(raw)
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         return f"/work/{rel}"
 
     def delete_work_file(self, path: str) -> bool:
@@ -623,7 +629,7 @@ class WorkspaceVFS:
                     )
             dirnames.sort()
             for fn in sorted(filenames):
-                if fn.startswith(".") and ".tmp." in fn:
+                if fn.startswith(".foliorun.") and fn.endswith(".tmp"):
                     continue
                 fp = dp_path / fn
                 if fp.is_symlink():
@@ -665,7 +671,7 @@ class WorkspaceVFS:
         unchanged = tuple(sorted(p for p in live if p in base and live[p] == base[p]))
         return WorkDiff(added=added, modified=modified, deleted=deleted, unchanged=unchanged)
 
-    def reset_to_base(self, path: str | None = None) -> list[str]:
+    def reset_to_base(self, path: str | None = None, *, force: bool = False) -> list[str]:
         """Restore one file or the entire /work/ workspace back to /work/.base/."""
         self.verify_base_integrity()
         restored: list[str] = []
@@ -675,24 +681,59 @@ class WorkspaceVFS:
             base_fp = self.base_dir / rel
             if not base_fp.is_file():
                 raise FileNotFoundError(f"No baseline snapshot for {vfs_path}")
-            # Explicit single-file restore safely clears ONLY blocking type conflicts along ``rel``
-            # without touching unrelated working edits.
+            raw_base = base_fp.read_bytes()
+
+            # Check target and ancestors before mutating anything.
             parts = PurePosixPath(rel).parts
             cur = self.work_dir
+            blocking_file: Path | None = None
             for part in parts[:-1]:
                 cur = cur / part
                 if cur.is_symlink():
                     raise WorkspaceAccessError("symlink_forbidden", f"Symlink in /work: {rel}")
                 if cur.is_file():
-                    cur.unlink()
-            target = self._resolve_work_host_path(rel)
-            if target.is_dir():
+                    blocking_file = cur
+                    break
+
+            target = self._resolve_work_host_path(rel) if blocking_file is None else None
+            if target is not None and target.is_dir():
                 if target == self.base_dir or target.is_relative_to(self.base_dir):
                     raise WorkspaceAccessError(
                         "base_snapshot_immutable", f"Cannot overwrite baseline: {vfs_path}"
                     )
-                shutil.rmtree(target)
-            self.write_work_bytes(vfs_path, base_fp.read_bytes())
+                if any(target.iterdir()):
+                    if not force:
+                        raise WorkspaceAccessError(
+                            "path_conflict",
+                            f"Cannot restore {vfs_path}: non-empty directory exists "
+                            "(pass force=True to replace)",
+                        )
+                    shutil.rmtree(target)
+                else:
+                    target.rmdir()
+
+            # Stage restored bytes in a short unique temp file first, and preserve any
+            # blocking ancestor file via a rollback backup until installation succeeds.
+            staged = self.work_dir / f".foliorun.{uuid4().hex[:12]}.tmp"
+            backup: Path | None = None
+            try:
+                staged.write_bytes(raw_base)
+                if blocking_file is not None:
+                    backup = self.work_dir / f".foliorun.{uuid4().hex[:12]}.bak.tmp"
+                    os.replace(blocking_file, backup)
+                final_target = self._resolve_work_host_path(rel)
+                final_target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(staged, final_target)
+            except BaseException:
+                staged.unlink(missing_ok=True)
+                if backup is not None and backup.exists() and blocking_file is not None:
+                    if blocking_file.is_dir():
+                        shutil.rmtree(blocking_file, ignore_errors=True)
+                    os.replace(backup, blocking_file)
+                raise
+            else:
+                if backup is not None:
+                    backup.unlink(missing_ok=True)
             return [vfs_path]
 
         # Remove all non-.base files and empty dirs first, then restore every .base file.
