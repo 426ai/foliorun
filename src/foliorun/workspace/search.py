@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import json
 import re
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -15,6 +16,67 @@ from .vfs import MountEntry, WorkspaceVFS, normalize_vfs_path
 DEFAULT_MAX_OUTPUT_CHARS = 3_000
 MAX_REGEX_QUERY_CHARS = 512
 DEFAULT_SEARCH_TIMEOUT_SECONDS = 5.0
+
+# Isolated subprocess regex scanner: can be SIGKILLed immediately on timeout so
+# catastrophic backtracking cannot hold the host interpreter GIL.
+_SUBPROCESS_REGEX_SCAN_SCRIPT = r"""
+import json, re, sys
+
+_TOC_LEADER_RE = re.compile(r"(?:\.{3,}|…{2,}|·{3,}|-{4,})\s*\d+\s*$")
+_TOC_TRAILING_PAGE_RE = re.compile(
+    r"^(?:第?\s*[\d一二三四五六七八九十百]+[章节条款.]|\d+(?:\.\d+)+)\s+\S.{0,70}\s+\d{1,4}\s*$"
+)
+_TOC_HEADING_RE = re.compile(r"^(?:#+\s*)?(?:目\s*录|table\s+of\s+contents|contents)\s*$", re.I)
+
+def is_toc_like(line, in_toc):
+    s = line.strip()
+    if not s:
+        return False
+    if _TOC_LEADER_RE.search(s) or _TOC_TRAILING_PAGE_RE.match(s):
+        return True
+    return bool(in_toc and len(s) <= 90 and re.search(r"\b\d{1,4}\s*$", s))
+
+def make_snippet(line, term, max_len=200):
+    s = line.strip()
+    if len(s) <= max_len:
+        return s
+    pos = s.lower().find(term.lower())
+    if pos == -1:
+        return s[: max_len - 1] + "…"
+    start = max(0, pos - 40)
+    end = min(len(s), start + max_len - 2)
+    return ("…" if start > 0 else "") + s[start:end] + ("…" if end < len(s) else "")
+
+payload = json.loads(sys.stdin.read())
+pat = re.compile(payload["query"], re.IGNORECASE)
+out = []
+for entry_path, text in payload["files"]:
+    lines = text.splitlines()
+    in_toc = False
+    rem = 0
+    for idx, line in enumerate(lines, start=1):
+        s = line.strip()
+        if _TOC_HEADING_RE.match(s):
+            in_toc = True
+            rem = 80
+        elif in_toc:
+            if s.startswith("#") and not _TOC_HEADING_RE.match(s):
+                in_toc = False
+                rem = 0
+            elif rem > 0:
+                rem -= 1
+            else:
+                in_toc = False
+        if not s:
+            continue
+        m = pat.search(line)
+        if m is None:
+            continue
+        toc = is_toc_like(line, in_toc)
+        score = 1000 + (0 if toc else 500)
+        out.append([score, entry_path, idx, make_snippet(line, m.group(0)), toc])
+print(json.dumps(out, ensure_ascii=False))
+"""
 
 _TOC_LEADER_RE = re.compile(r"(?:\.{3,}|…{2,}|·{3,}|-{4,})\s*\d+\s*$")
 _TOC_TRAILING_PAGE_RE = re.compile(
@@ -397,15 +459,48 @@ async def vfs_search(
         return out
 
     if pattern is not None:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            "-c",
+            _SUBPROCESS_REGEX_SCAN_SCRIPT,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        req_bytes = json.dumps({"query": query, "files": file_texts}, ensure_ascii=False).encode(
+            "utf-8"
+        )
         try:
             async with asyncio.timeout(timeout_seconds):
-                scored = await asyncio.to_thread(_scan_all)
+                stdout_b, _stderr_b = await proc.communicate(req_bytes)
         except TimeoutError:
+            proc.kill()
+            await proc.wait()
             return {
                 "ok": False,
                 "error": "search_timeout",
                 "message": "Regex search timed out; simplify the pattern or use keyword search.",
             }
+        if proc.returncode != 0:
+            return {
+                "ok": False,
+                "error": "regex_search_failed",
+                "message": "Isolated regex search failed.",
+            }
+        raw_hits = json.loads(stdout_b.decode("utf-8"))
+        scored = [
+            _ScoredMatch(
+                score=int(item[0]),
+                path=str(item[1]),
+                line=int(item[2]),
+                snippet=str(item[3]),
+                matched_terms=(),
+                all_terms_matched=True,
+                toc_like=bool(item[4]),
+            )
+            for item in raw_hits
+        ]
     else:
         scored = _scan_all()
 

@@ -950,7 +950,11 @@ async def test_opensandbox_backend_locks_ro_dirs_and_rolls_back_failed_hydrate()
     async def _fake_run(cmd: str, opts=None):
         nonlocal fail_mkdir
         commands_seen.append(cmd)
-        if fail_mkdir and cmd.startswith("mkdir -p") and "/skills/demo" in cmd:
+        if (
+            fail_mkdir
+            and cmd.startswith("mkdir -p")
+            and ("/skills/demo" in cmd or "/work/sub" in cmd)
+        ):
             fail_mkdir = False
             return SimpleNamespace(error="disk_busy", exit_code=1, text="")
         return SimpleNamespace(error=None, exit_code=0, text="ok")
@@ -992,3 +996,102 @@ async def test_opensandbox_backend_locks_ro_dirs_and_rolls_back_failed_hydrate()
         assert len(written_entries) == 4
         assert any("chmod 0555" in cmd and "/skills/demo" in cmd for cmd in commands_seen)
         assert any("chmod 0555" in cmd and "/work/.base" in cmd for cmd in commands_seen)
+
+        # If a hydrate clears /work/a.txt then fails at mkdir, reverting to b"1" MUST re-upload.
+        written_entries.clear()
+        fail_mkdir = True
+        with pytest.raises(WorkspaceSandboxError, match="hydrate_failed"):
+            await backend.hydrate(
+                work_files={"/work/a.txt": b"2", "/work/sub/b.txt": b"x"},
+                base_files={"/work/.base/a.txt": b"0"},
+                skill_files={"/skills/demo/SKILL.md": b"guide"},
+                project_files={"/project/spec.txt": b"spec"},
+            )
+        # Re-hydrate back to original b"1" -> must NOT skip uploading /work/a.txt!
+        fail_mkdir = False
+        await backend.hydrate(
+            work_files={"/work/a.txt": b"1"},
+            base_files={"/work/.base/a.txt": b"0"},
+            skill_files={"/skills/demo/SKILL.md": b"guide"},
+            project_files={"/project/spec.txt": b"spec"},
+        )
+        assert any(e.path == "/work/a.txt" and e.data == b"1" for e in written_entries)
+
+
+async def test_vfs_rejects_nonadjacent_and_baseline_ancestor_conflicts(tmp_path: Path):
+    """Non-adjacent file/dir conflicts (draft, draft-old, draft/notes) and single-file type
+    conflicts must fail before mutating any existing files.
+    """
+    work_dir = tmp_path / "conflict_work"
+    with WorkspaceVFS(work_dir=work_dir, initial_work_files={"/work/keep": "v1"}) as vfs:
+        # 1. Non-adjacent conflict separated by 'draft-old'
+        with pytest.raises(WorkspaceAccessError, match="path_conflict"):
+            vfs.seed_work(
+                {
+                    "/work/draft": "file",
+                    "/work/draft-old": "sibling",
+                    "/work/draft/notes.txt": "child",
+                }
+            )
+        assert not (work_dir / "draft").exists()
+        assert not (work_dir / "draft-old").exists()
+
+        # 2. Baseline ancestor is a regular file (.base/keep) -> must preserve active /work/keep
+        vfs.write_work_bytes("/work/keep", "unsaved-edit")
+        with pytest.raises(WorkspaceAccessError, match="base_snapshot_immutable"):
+            vfs.seed_work({"/work/keep/sub.txt": "child"})
+        assert await vfs.read_bytes("/work/keep") == b"unsaved-edit"
+
+        # 3. Single-file write cannot clobber an existing directory's files
+        vfs.write_work_bytes("/work/folder/a.txt", "precious")
+        with pytest.raises(WorkspaceAccessError, match="path_conflict"):
+            vfs.write_work_bytes("/work/folder", "overwrite-dir")
+        assert await vfs.read_bytes("/work/folder/a.txt") == b"precious"
+
+
+async def test_commit_revalidation_failure_clears_converged_for_repair():
+    """When commit() revalidation fails after host edits, converged resets so repairs can run."""
+
+    def gate(vfs: WorkspaceVFS, audit) -> GateResult:
+        text = vfs.work_host_path("/work/out.txt").read_text(encoding="utf-8")
+        return GateResult(passed=(text == "OK"), gate_name="ok_gate")
+
+    skills = SkillMount(
+        handlers=[
+            HostSkillHandler(
+                path="/skills/fix/repair.py",
+                handler=lambda ctx, args: ctx.vfs.write_work_bytes("/work/out.txt", "OK"),
+            )
+        ]
+    )
+    vfs = WorkspaceVFS(skill_mount=skills, initial_work_files={"/work/out.txt": "INIT"})
+    async with WorkspaceRuntime(vfs, gates=[gate], converge_on_gate_pass=True) as rt:
+        r1 = await rt.run(mode="skill", script="/skills/fix/repair.py")
+        assert r1["converged"] is True
+        # Host mutates file out-of-band so gate now fails
+        vfs.write_work_bytes("/work/out.txt", "BROKEN")
+        with pytest.raises(WorkspaceGateError, match="gate_not_passed"):
+            await rt.commit()
+        assert rt.audit.converged is False
+        # Repair skill can now execute and re-converge!
+        r2 = await rt.run(mode="skill", script="/skills/fix/repair.py")
+        assert r2.get("already_converged") is not True
+        assert r2["converged"] is True
+        res = await rt.commit()
+        assert res.committed is True
+
+
+async def test_regex_search_timeout_kills_catastrophic_backtracking_without_blocking():
+    """Catastrophic regex runs in an isolated subprocess and terminates promptly on timeout."""
+    import time
+
+    from foliorun.workspace import vfs_search
+
+    mount = MemoryProjectMount({"/project/evil.txt": ("a" * 27) + "!\n"})
+    with WorkspaceVFS(project_mount=mount) as vfs:
+        t0 = time.perf_counter()
+        res = await vfs_search(vfs, r"(a+)+$", path="/project", regex=True, timeout_seconds=0.15)
+        elapsed = time.perf_counter() - t0
+        assert res["ok"] is False
+        assert res["error"] == "search_timeout"
+        assert elapsed < 2.0

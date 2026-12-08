@@ -628,6 +628,8 @@ class WorkspaceRuntime:
             # can never slip past stale cached gate results.
             results = await self.evaluate_gates()
             if not all(r.passed for r in results):
+                # Invalidate stale convergence so callers can run repairs after a failed commit.
+                self.audit.converged = False
                 raise WorkspaceGateError(
                     "gate_not_passed",
                     "Cannot commit workspace: one or more deterministic GateHooks failed",

@@ -274,17 +274,19 @@ class OpenSandboxWorkspaceBackend:
             pending_work_hashes[norm] = digest
 
         # Remove stale /work files and any retired directory/file path conflicts before mkdir/write.
+        # Invalidate cache for ALL cleared paths BEFORE issuing destructive commands so a later
+        # mkdir/upload failure cannot leave stale hashes for deleted container files.
         paths_to_clear: set[str] = set(stale_work)
         for target in work_targets_to_write:
             paths_to_clear.add(target)
         if paths_to_clear:
+            for p in paths_to_clear:
+                self._hydrated_work_hashes.pop(p, None)
             rm_res = await self._box.commands.run(
                 shlex.join(["rm", "-rf", "--", *sorted(paths_to_clear)])
             )
             if rm_res.error or rm_res.exit_code not in (None, 0):
                 raise WorkspaceSandboxError("hydrate_failed", "Failed clearing stale /work paths")
-            for p in stale_work:
-                self._hydrated_work_hashes.pop(p, None)
 
         # Temporarily unlock any previously 0555-locked RO ancestor dirs shallowest-first.
         dirs_to_unlock = sorted(

@@ -222,11 +222,21 @@ class DurableSandboxTurnWorkflow:
                 isinstance(exc, ActivityError)
                 and isinstance(exc.cause, (asyncio.CancelledError, TemporalCancelledError))
             )
+            # Recover heartbeated sandbox_id when worker loss/timeout happened without signaling.
+            target_sandbox_id = self._sandbox_id
+            if not target_sandbox_id and isinstance(exc, ActivityError):
+                cause = exc.cause
+                hb_details = getattr(cause, "last_heartbeat_details", None) or ()
+                for detail in reversed(tuple(hb_details)):
+                    if isinstance(detail, dict) and detail.get("sandbox_id"):
+                        target_sandbox_id = str(detail["sandbox_id"])
+                        self._sandbox_id = target_sandbox_id
+                        break
             comp_killed = False
-            if self._sandbox_id:
+            if target_sandbox_id:
                 comp = workflow.start_activity(
                     "chatrun_sandbox_kill_compensation",
-                    self._sandbox_id,
+                    target_sandbox_id,
                     start_to_close_timeout=timedelta(seconds=30),
                     retry_policy=RetryPolicy(
                         maximum_attempts=3,

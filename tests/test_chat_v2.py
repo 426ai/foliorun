@@ -643,8 +643,18 @@ async def test_decoupled_run_manager_immediate_cancel_and_terminal_event_preserv
     assert entry2.task is not None
     await entry2.task
     assert entry2.buffer_truncated is True
-    replayed = [ev async for ev in mgr.subscribe(rid2)]
-    assert replayed[-1]["type"] == "RUN_FINISHED"
+    # Existing replay indices remain immutable AND terminal event is delivered at every cursor
+    replayed_all = [ev async for ev in mgr.subscribe(rid2)]
+    assert [e["type"] for e in replayed_all] == [
+        "TEXT_DELTA",
+        "TEXT_DELTA",
+        "TEXT_DELTA",
+        "RUN_FINISHED",
+    ]
+    replayed_from_2 = [ev async for ev in mgr.subscribe(rid2, after_index=2)]
+    assert [e.get("delta", e["type"]) for e in replayed_from_2] == ["c2", "RUN_FINISHED"]
+    replayed_from_3 = [ev async for ev in mgr.subscribe(rid2, after_index=3)]
+    assert [e["type"] for e in replayed_from_3] == ["RUN_FINISHED"]
 
 
 def test_artifact_gc_retries_failed_blob_deletion_on_next_sweep():

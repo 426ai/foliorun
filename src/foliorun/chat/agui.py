@@ -307,6 +307,7 @@ class ManagedRun:
     run_id: UUID
     task: asyncio.Task[None] | None = None
     events: list[Any] = field(default_factory=list)
+    terminal_event: Any | None = None
     subscribers: set[asyncio.Queue[Any | None]] = field(default_factory=set)
     done: bool = False
     buffer_truncated: bool = False
@@ -370,9 +371,10 @@ class DecoupledRunManager:
                 entry.events.append(event)
             else:
                 entry.buffer_truncated = True
-                if _is_terminal_event(event) and self._max_buffered >= 1:
-                    # Preserve terminal events even when the replay buffer is full.
-                    entry.events[-1] = event
+                if _is_terminal_event(event):
+                    # Store terminal event in a dedicated slot so existing replay indices
+                    # stay immutable and reconnecting clients at any cursor see completion.
+                    entry.terminal_event = event
             for q in tuple(entry.subscribers):
                 q.put_nowait(event)
 
@@ -402,13 +404,21 @@ class DecoupledRunManager:
         if entry is None:
             return
         queue: asyncio.Queue[Any | None] = asyncio.Queue()
-        snapshot = list(entry.events[max(0, after_index) :])
+        start_idx = max(0, after_index)
+        snapshot = list(entry.events[start_idx:])
+        terminal_snapshot = (
+            entry.terminal_event
+            if (entry.terminal_event is not None and start_idx <= len(entry.events))
+            else None
+        )
         done = entry.done
         if not done:
             entry.subscribers.add(queue)
         try:
             for ev in snapshot:
                 yield ev
+            if terminal_snapshot is not None:
+                yield terminal_snapshot
             if done:
                 return
             while True:
