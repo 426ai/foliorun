@@ -1082,16 +1082,109 @@ async def test_commit_revalidation_failure_clears_converged_for_repair():
 
 
 async def test_regex_search_timeout_kills_catastrophic_backtracking_without_blocking():
-    """Catastrophic regex runs in an isolated subprocess and terminates promptly on timeout."""
+    """Catastrophic regex runs in an isolated subprocess and terminates on timeout or cancel."""
+    import asyncio
     import time
 
     from foliorun.workspace import vfs_search
 
-    mount = MemoryProjectMount({"/project/evil.txt": ("a" * 27) + "!\n"})
+    mount = MemoryProjectMount(
+        {
+            "/project/evil.txt": ("a" * 27) + "!\n",
+            "/project/cjk.txt": "关键条款：施工工期180日历天\n",
+        }
+    )
     with WorkspaceVFS(project_mount=mount) as vfs:
+        # 1. Non-ASCII regex round-trip over ASCII-escaped JSON pipes
+        cjk = await vfs_search(vfs, r"施工工期\d+日历天", path="/project", regex=True)
+        assert cjk["ok"] is True and cjk["total_matches"] == 1
+        assert "180日历天" in cjk["matches"][0]["snippet"]
+
+        # 2. Timeout terminates subprocess promptly
         t0 = time.perf_counter()
         res = await vfs_search(vfs, r"(a+)+$", path="/project", regex=True, timeout_seconds=0.15)
         elapsed = time.perf_counter() - t0
         assert res["ok"] is False
         assert res["error"] == "search_timeout"
         assert elapsed < 2.0
+
+        # 3. Outer task cancellation terminates subprocess and re-raises CancelledError
+        task = asyncio.create_task(
+            vfs_search(vfs, r"(a+)+$", path="/project", regex=True, timeout_seconds=10.0)
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+async def test_single_file_reset_after_dir_file_swap_and_failed_rm_retry(tmp_path: Path):
+    """Single-file reset_to_base handles dir<->file swaps while preserving unrelated edits,
+    and OpenSandboxWorkspaceBackend retries failed rm on deleted /work files.
+    """
+    with WorkspaceVFS(
+        initial_work_files={
+            "/work/draft/section.txt": "base-section",
+            "/work/notes.txt": "base-notes",
+        }
+    ) as vfs:
+        vfs.apply_sync_back(
+            {"/work/draft": b"replaced-with-file", "/work/notes.txt": b"edited-notes"},
+            max_file_bytes=4096,
+            max_total_bytes=8192,
+            max_files=10,
+        )
+        # Single-file restore must restore /work/draft/section.txt without losing edited-notes
+        vfs.reset_to_base("/work/draft/section.txt")
+        assert await vfs.read_bytes("/work/draft/section.txt") == b"base-section"
+        assert await vfs.read_bytes("/work/notes.txt") == b"edited-notes"
+
+    # Failed rm on deleted /work/obsolete.txt must be retried on next hydrate
+    rm_commands: list[str] = []
+    fail_rm = False
+
+    async def _fake_run(cmd: str, opts=None):
+        nonlocal fail_rm
+        if cmd.startswith("rm -rf"):
+            rm_commands.append(cmd)
+            if fail_rm and "/work/obsolete.txt" in cmd:
+                fail_rm = False
+                return SimpleNamespace(error="rm_busy", exit_code=1, text="")
+        return SimpleNamespace(error=None, exit_code=0, text="ok")
+
+    fake_box = SimpleNamespace(
+        id="osbx-rm-retry",
+        commands=SimpleNamespace(run=AsyncMock(side_effect=_fake_run)),
+        files=SimpleNamespace(write_files=AsyncMock()),
+        kill=AsyncMock(),
+        close=AsyncMock(),
+    )
+    cfg = OpenSandboxConfig(endpoint="http://127.0.0.1:28098", api_key="k", image="fictional:v2")
+    backend = OpenSandboxWorkspaceBackend(cfg)
+    with patch("opensandbox.sandbox.Sandbox.create", AsyncMock(return_value=fake_box)):
+        await backend.start()
+        from foliorun.workspace import WorkspaceSandboxError
+
+        await backend.hydrate(
+            work_files={"/work/obsolete.txt": b"old", "/work/keep.txt": b"k"},
+            base_files={},
+            skill_files={},
+            project_files={},
+        )
+        rm_commands.clear()
+        fail_rm = True
+        with pytest.raises(WorkspaceSandboxError, match="hydrate_failed"):
+            await backend.hydrate(
+                work_files={"/work/keep.txt": b"k"},
+                base_files={},
+                skill_files={},
+                project_files={},
+            )
+        # Next hydrate MUST retry removing /work/obsolete.txt!
+        await backend.hydrate(
+            work_files={"/work/keep.txt": b"k"},
+            base_files={},
+            skill_files={},
+            project_files={},
+        )
+        assert sum("/work/obsolete.txt" in cmd for cmd in rm_commands) == 2

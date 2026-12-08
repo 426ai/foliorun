@@ -47,7 +47,7 @@ def make_snippet(line, term, max_len=200):
     end = min(len(s), start + max_len - 2)
     return ("…" if start > 0 else "") + s[start:end] + ("…" if end < len(s) else "")
 
-payload = json.loads(sys.stdin.read())
+payload = json.loads(sys.stdin.buffer.read().decode("ascii"))
 pat = re.compile(payload["query"], re.IGNORECASE)
 out = []
 for entry_path, text in payload["files"]:
@@ -75,7 +75,7 @@ for entry_path, text in payload["files"]:
         toc = is_toc_like(line, in_toc)
         score = 1000 + (0 if toc else 500)
         out.append([score, entry_path, idx, make_snippet(line, m.group(0)), toc])
-print(json.dumps(out, ensure_ascii=False))
+sys.stdout.buffer.write(json.dumps(out, ensure_ascii=True).encode("ascii"))
 """
 
 _TOC_LEADER_RE = re.compile(r"(?:\.{3,}|…{2,}|·{3,}|-{4,})\s*\d+\s*$")
@@ -459,6 +459,10 @@ async def vfs_search(
         return out
 
     if pattern is not None:
+        # Serialize ASCII-escaped JSON BEFORE spawning so encoding issues never leak a child.
+        req_bytes = json.dumps({"query": query, "files": file_texts}, ensure_ascii=True).encode(
+            "ascii"
+        )
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
             "-I",
@@ -467,9 +471,6 @@ async def vfs_search(
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-        )
-        req_bytes = json.dumps({"query": query, "files": file_texts}, ensure_ascii=False).encode(
-            "utf-8"
         )
         try:
             async with asyncio.timeout(timeout_seconds):
@@ -482,13 +483,21 @@ async def vfs_search(
                 "error": "search_timeout",
                 "message": "Regex search timed out; simplify the pattern or use keyword search.",
             }
+        except BaseException:
+            if proc.returncode is None:
+                proc.kill()
+            try:
+                await asyncio.shield(proc.wait())
+            except BaseException:
+                pass
+            raise
         if proc.returncode != 0:
             return {
                 "ok": False,
                 "error": "regex_search_failed",
                 "message": "Isolated regex search failed.",
             }
-        raw_hits = json.loads(stdout_b.decode("utf-8"))
+        raw_hits = json.loads(stdout_b.decode("ascii"))
         scored = [
             _ScoredMatch(
                 score=int(item[0]),

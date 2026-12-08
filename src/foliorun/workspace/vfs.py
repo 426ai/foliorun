@@ -675,6 +675,23 @@ class WorkspaceVFS:
             base_fp = self.base_dir / rel
             if not base_fp.is_file():
                 raise FileNotFoundError(f"No baseline snapshot for {vfs_path}")
+            # Explicit single-file restore safely clears ONLY blocking type conflicts along ``rel``
+            # without touching unrelated working edits.
+            parts = PurePosixPath(rel).parts
+            cur = self.work_dir
+            for part in parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise WorkspaceAccessError("symlink_forbidden", f"Symlink in /work: {rel}")
+                if cur.is_file():
+                    cur.unlink()
+            target = self._resolve_work_host_path(rel)
+            if target.is_dir():
+                if target == self.base_dir or target.is_relative_to(self.base_dir):
+                    raise WorkspaceAccessError(
+                        "base_snapshot_immutable", f"Cannot overwrite baseline: {vfs_path}"
+                    )
+                shutil.rmtree(target)
             self.write_work_bytes(vfs_path, base_fp.read_bytes())
             return [vfs_path]
 

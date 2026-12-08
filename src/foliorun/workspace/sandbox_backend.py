@@ -151,6 +151,7 @@ class OpenSandboxWorkspaceBackend:
         self._sandbox_id: str | None = None
         self._hydrated_ro_hashes: dict[str, str] = {}
         self._hydrated_work_hashes: dict[str, str] = {}
+        self._known_work_paths: set[str] = set()
         self._locked_ro_dirs: set[str] = set()
         self.killed: bool = False
 
@@ -258,7 +259,9 @@ class OpenSandboxWorkspaceBackend:
                 pending_ro_hashes[norm] = digest
 
         # 2. Writable /work/ partition (mode=644, synced whenever host /work changed).
-        stale_work = sorted(set(self._hydrated_work_hashes) - set(work_files))
+        stale_work = sorted(
+            (self._known_work_paths | set(self._hydrated_work_hashes)) - set(work_files)
+        )
         work_targets_to_write: list[str] = []
         for raw_path, raw_bytes in sorted(work_files.items()):
             norm = normalize_vfs_path(raw_path)
@@ -274,8 +277,8 @@ class OpenSandboxWorkspaceBackend:
             pending_work_hashes[norm] = digest
 
         # Remove stale /work files and any retired directory/file path conflicts before mkdir/write.
-        # Invalidate cache for ALL cleared paths BEFORE issuing destructive commands so a later
-        # mkdir/upload failure cannot leave stale hashes for deleted container files.
+        # Invalidate verified upload-skip hashes immediately, while retaining _known_work_paths
+        # until rm confirms deletion so a failed rm is retried on the next hydration.
         paths_to_clear: set[str] = set(stale_work)
         for target in work_targets_to_write:
             paths_to_clear.add(target)
@@ -287,6 +290,7 @@ class OpenSandboxWorkspaceBackend:
             )
             if rm_res.error or rm_res.exit_code not in (None, 0):
                 raise WorkspaceSandboxError("hydrate_failed", "Failed clearing stale /work paths")
+            self._known_work_paths.difference_update(stale_work)
 
         # Temporarily unlock any previously 0555-locked RO ancestor dirs shallowest-first.
         dirs_to_unlock = sorted(
@@ -306,6 +310,9 @@ class OpenSandboxWorkspaceBackend:
                 raise WorkspaceSandboxError("hydrate_failed", "Failed creating VFS directories")
 
         if write_entries:
+            # Record target work paths as potentially present before upload so partial writes
+            # are cleaned up if later removed from host.
+            self._known_work_paths.update(work_targets_to_write)
             await self._box.files.write_files(write_entries)
 
         if ro_paths_to_lock:
@@ -459,9 +466,10 @@ class OpenSandboxWorkspaceBackend:
             harvested[p] = data
             self._hydrated_work_hashes[p] = sha256_bytes(data)
 
-        # Remove hashes for deleted files so container state tracking stays accurate.
+        # Remove hashes/known paths for deleted files so container state tracking stays accurate.
         for deleted in list(set(self._hydrated_work_hashes) - set(harvested)):
             self._hydrated_work_hashes.pop(deleted, None)
+        self._known_work_paths = set(harvested)
         return harvested
 
     async def destroy(self) -> None:
