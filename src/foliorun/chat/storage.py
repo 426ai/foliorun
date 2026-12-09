@@ -38,12 +38,28 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def sanitize_filename(filename: str | None, fallback: str = "file.bin") -> str:
+def sanitize_filename(
+    filename: str | None, fallback: str = "file.bin", *, max_utf8_bytes: int = 255
+) -> str:
     raw = PurePosixPath((filename or "").replace("\\", "/")).name
     cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", raw).strip()
     if not cleaned or cleaned in {".", ".."}:
         return fallback
-    return cleaned[:255]
+    if len(cleaned.encode("utf-8")) <= max_utf8_bytes:
+        return cleaned
+    # Preserve extension when possible and truncate stem by UTF-8 byte length safely.
+    suffix = PurePosixPath(cleaned).suffix
+    suffix_bytes = suffix.encode("utf-8")
+    if suffix and len(suffix_bytes) < max_utf8_bytes:
+        stem = cleaned[: -len(suffix)]
+        budget = max_utf8_bytes - len(suffix_bytes)
+        trimmed_stem = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip()
+        if trimmed_stem and trimmed_stem not in {".", ".."}:
+            return f"{trimmed_stem}{suffix}"
+    trimmed = cleaned.encode("utf-8")[:max_utf8_bytes].decode("utf-8", errors="ignore").strip()
+    if not trimmed or trimmed in {".", ".."}:
+        return fallback
+    return trimmed
 
 
 @runtime_checkable

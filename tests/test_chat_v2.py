@@ -686,3 +686,12 @@ def test_artifact_gc_retries_failed_blob_deletion_on_next_sweep():
     assert report.physical_blobs_deleted == 1
     assert not backend.exists(att.object_key)
     assert store.pending_blob_deletions == set()
+
+
+def test_sanitize_filename_bounds_utf8_byte_length_and_preserves_suffix():
+    from foliorun.chat import sanitize_filename
+
+    long_cjk = ("招" * 120) + ".docx"
+    cleaned = sanitize_filename(long_cjk)
+    assert len(cleaned.encode("utf-8")) <= 255
+    assert cleaned.endswith(".docx")

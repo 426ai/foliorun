@@ -1367,6 +1367,28 @@ async def test_host_skill_allow_source_read_true_sources_and_mandatory_header(tm
         assert "allow_source_read=False" in opted_out["content"]
         assert hydrated_by_path["/skills/ref/opted_out.py"][1] == opted_out["content"]
 
+        # Re-registering an existing handler to toggle allow_source_read=True must show real source
+        skill_mount.register_handler(handlers[3], allow_source_read=True)
+        toggled = await rt.read("/skills/ref/opted_out.py")
+        assert toggled["ok"] is True
+        assert HOST_SKILL_REFERENCE_HEADER in toggled["content"]
+        assert "INSPECTABLE_FALLBACK_TOKEN_777" in toggled["content"]
+        assert "SOURCE READ DISABLED" not in toggled["content"]
+
+        # Pinned sha256 against source_text/source_path verifies raw source independent of toggle
+        pinned_src = "def pinned_ok(): return 1\n"
+        pinned_handler = HostSkillHandler(
+            path="/skills/ref/pinned.py",
+            handler=lambda ctx, args: {"ok": True},
+            source_text=pinned_src,
+            sha256=sha256_hex(pinned_src.encode("utf-8")),
+            allow_source_read=False,
+        )
+        skill_mount.register_handler(pinned_handler)
+        assert (await rt.run(mode="skill", script="/skills/ref/pinned.py"))["ok"] is True
+        skill_mount.register_handler(pinned_handler, allow_source_read=True)
+        assert (await rt.run(mode="skill", script="/skills/ref/pinned.py"))["ok"] is True
+
 
 async def test_host_skill_allow_source_read_unreadable_callable_degrades_gracefully(tmp_path: Path):
     """C built-ins, exec()-generated callables, and missing source_path never crash."""

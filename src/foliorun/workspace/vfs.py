@@ -456,7 +456,11 @@ class SkillMount:
         *,
         allow_source_read: bool | None = None,
     ) -> None:
-        if handler.path in self._files and handler.path not in self._signature_sources:
+        if (
+            handler.path not in self._handlers
+            and handler.path in self._files
+            and handler.path not in self._signature_sources
+        ):
             # Preserve pre-registered raw bytes for SHA-256 verification before rendering
             # the model-visible stub or header-prefixed reference view.
             self._signature_sources[handler.path] = self._files[handler.path]
@@ -490,8 +494,19 @@ class SkillMount:
         return norm in self._files
 
     def verify_handler_signature(self, handler: HostSkillHandler) -> str:
-        """Verify pinned SHA-256 against raw script bytes (or rendered view) and return digest."""
+        """Verify pinned SHA-256 against raw script bytes (independent of stub/header view)."""
         raw = self._signature_sources.get(handler.path)
+        if raw is None and handler.source_text is not None:
+            raw = handler.source_text.encode("utf-8")
+        if raw is None and handler.source_path is not None:
+            try:
+                raw = Path(handler.source_path).read_bytes()
+            except OSError as exc:
+                if handler.sha256 is not None:
+                    raise WorkspaceAccessError(
+                        "skill_source_unreadable",
+                        f"Cannot read source_path for pinned skill {handler.path}: {exc}",
+                    ) from exc
         if raw is None:
             raw = self._files.get(handler.path)
         computed = sha256_bytes(raw) if raw is not None else sha256_bytes(handler.path.encode())
