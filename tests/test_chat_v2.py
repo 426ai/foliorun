@@ -691,7 +691,12 @@ def test_artifact_gc_retries_failed_blob_deletion_on_next_sweep():
 def test_sanitize_filename_bounds_utf8_byte_length_and_preserves_suffix():
     from foliorun.chat import sanitize_filename
 
-    long_cjk = ("招" * 120) + ".docx"
-    cleaned = sanitize_filename(long_cjk)
-    assert len(cleaned.encode("utf-8")) <= 255
-    assert cleaned.endswith(".docx")
+    long_a = ("招" * 83) + "甲.docx"
+    long_b = ("招" * 83) + "乙.docx"
+    clean_a = sanitize_filename(long_a)
+    clean_b = sanitize_filename(long_b)
+    assert len(clean_a.encode("utf-8")) <= 255
+    assert len(clean_b.encode("utf-8")) <= 255
+    assert clean_a.endswith(".docx") and clean_b.endswith(".docx")
+    assert clean_a != clean_b
+    assert clean_a != ("招" * 83) + ".docx"

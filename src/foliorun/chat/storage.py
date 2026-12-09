@@ -47,19 +47,23 @@ def sanitize_filename(
         return fallback
     if len(cleaned.encode("utf-8")) <= max_utf8_bytes:
         return cleaned
-    # Preserve extension when possible and truncate stem by UTF-8 byte length safely.
+    # Preserve extension and append a short hash suffix of the original name when truncating
+    # so distinct overlong filenames never collide after byte-length truncation.
+    tag = f"_{sha256_hex(cleaned.encode('utf-8'))[:8]}"
+    tag_bytes = tag.encode("utf-8")
     suffix = PurePosixPath(cleaned).suffix
     suffix_bytes = suffix.encode("utf-8")
-    if suffix and len(suffix_bytes) < max_utf8_bytes:
+    if suffix and (len(suffix_bytes) + len(tag_bytes)) < max_utf8_bytes:
         stem = cleaned[: -len(suffix)]
-        budget = max_utf8_bytes - len(suffix_bytes)
+        budget = max_utf8_bytes - len(suffix_bytes) - len(tag_bytes)
         trimmed_stem = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip()
         if trimmed_stem and trimmed_stem not in {".", ".."}:
-            return f"{trimmed_stem}{suffix}"
-    trimmed = cleaned.encode("utf-8")[:max_utf8_bytes].decode("utf-8", errors="ignore").strip()
+            return f"{trimmed_stem}{tag}{suffix}"
+    budget = max(0, max_utf8_bytes - len(tag_bytes))
+    trimmed = cleaned.encode("utf-8")[:budget].decode("utf-8", errors="ignore").strip()
     if not trimmed or trimmed in {".", ".."}:
         return fallback
-    return trimmed
+    return f"{trimmed}{tag}"
 
 
 @runtime_checkable
