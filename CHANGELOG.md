@@ -20,6 +20,11 @@
   per-task reuse, deny-egress `NetworkPolicy`, `--cap-drop=ALL` compatibility,
   safe sync-back, unified Layer-3 `GateHook` convergence, atomic `CommitHook`,
   relaxed safety fuses (`60`/`120`), and `DuplicateCallGuard`.
+- Enforce environment transparency and opt-in host-skill source disclosure via
+  `HostSkillHandler.allow_source_read` (`False` by default, with optional
+  `SkillMount.default_allow_source_read`, `source_text`/`source_path`/`inspect.getsource`
+  resolution, graceful fallback, and mandatory `[HOST-EXECUTED SKILL]` headers
+  kept consistent between VFS `read()` and sandbox `mode=444` mounts).
 - Preserve 100% backward compatibility with all existing v1 APIs and tests.
 
 ## 0.1.1.dev5

@@ -686,12 +686,29 @@ class WorkspaceRuntime:
             instructions
             if instructions is not None
             else (
-                "## Unified CoW Workspace (/project, /skills, /work)\n"
-                "Use the 4 universal tools (`ls`, `search`, `read`, `run`) to explore "
-                "`/project/` (read-only), inspect `/skills/` (read-only), and modify `/work/`.\n"
-                "- Prefer `run(mode='skill', script='/skills/...')` for built-in signed skills.\n"
-                "- Escalate to `run(mode='python' | 'bash', ...)` when custom processing or "
-                "gate repair is required.\n"
+                "## Unified CoW Workspace & Transparent Execution Environment\n"
+                "You operate over a unified three-partition POSIX workspace via 4 tools "
+                "(`ls`, `search`, `read`, `run`):\n"
+                "- `/project/...` (read-only): lazy project data projection.\n"
+                "- `/skills/...` (read-only): skill guides, shared helpers, and official "
+                "host-signed skill entries.\n"
+                "- `/work/...` (read-write copy-on-write): isolated working copy paired with "
+                "immutable `/work/.base/...` snapshots.\n"
+                "\n"
+                "### Execution Environment & Lifecycle\n"
+                "- **Host-executed official skills** (`run(mode='skill', script='/skills/...')`): "
+                "execute directly inside the **host application process** (zero container startup) "
+                "against `/work/`. Do NOT try to run or import host-executed skills inside "
+                "sandbox `python`/`bash`.\n"
+                "- **Isolated sandbox execution** (`run(mode='python' | 'bash', ...)`): "
+                "lazily provisions an **egress-denied OpenSandbox container** (no outbound "
+                "internet, privilege-dropped, `/project`, `/skills`, `/work/.base` read-only), "
+                "hydrates `/work/` + requested `/project/` files, and syncs `/work/` changes "
+                "back to the host after execution.\n"
+                "- **Deterministic gates & atomic commit**: every `/work/` mutation (host skill "
+                "or sandbox) is validated by Layer-3 deterministic gates; outputs commit "
+                "atomically only after gates pass, and the container is destroyed when the task "
+                "ends.\n"
                 "- Paginate `search` via `offset` and `read` via `start_line`/`char_offset`.\n"
             )
         )
@@ -761,7 +778,14 @@ def build_workspace_toolset(runtime: WorkspaceRuntime) -> Any:
         args: dict[str, Any] | None = None,
         sync_project_paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Run a signed /skills script (mode='skill') or Python/bash in a lazy sandbox."""
+        """Execute a host-signed skill or custom code in an isolated OpenSandbox container.
+
+        - ``mode="skill"``: runs a registered `/skills/...` handler inside the **host
+          application process** directly against `/work/` (zero container startup).
+        - ``mode="python"`` / ``mode="bash"``: lazily runs inside an **egress-denied isolated
+          OpenSandbox container** (no outbound internet, `/work` synced back to host, verified
+          by Layer-3 gates before atomic commit, container destroyed when the task finishes).
+        """
         return await runtime.run(
             mode=mode,
             script=script,

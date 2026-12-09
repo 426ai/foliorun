@@ -21,6 +21,11 @@ from .errors import WorkspaceAccessError
 PARTITION_ROOTS = ("/project", "/skills", "/work")
 WORK_BASE_ROOT = "/work/.base"
 
+HOST_SKILL_STUB_HEADER = "[HOST-EXECUTED SKILL — SOURCE READ DISABLED]"
+HOST_SKILL_REFERENCE_HEADER = "[HOST-EXECUTED SKILL — READ-ONLY REFERENCE]"
+
+_UNSET: Any = object()
+
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -234,25 +239,127 @@ class DirectoryReadOnlyMount:
         return local.read_bytes()
 
 
-@dataclass(frozen=True)
+def render_host_skill_stub(
+    path: str,
+    *,
+    description: str = "",
+    usage_hint: str = "",
+) -> str:
+    """Render the default read-only stub when ``allow_source_read=False``."""
+    lines = [
+        f"# {HOST_SKILL_STUB_HEADER}",
+        "# Execution environment: HOST APPLICATION PROCESS (NOT inside the isolated sandbox).",
+        "# Source code reading is disabled by host policy (allow_source_read=False).",
+        f'# Invoke via: run(mode="skill", script="{path}", args={{...}})',
+    ]
+    if description.strip():
+        lines.append(f"# Description: {description.strip()}")
+    if usage_hint.strip():
+        lines.append(f"# Usage: {usage_hint.strip()}")
+    return "\n".join(lines) + "\n"
+
+
+def render_host_skill_reference(
+    path: str,
+    source: str,
+    *,
+    description: str = "",
+    usage_hint: str = "",
+) -> str:
+    """Wrap readable host skill source with a mandatory unbypassable environment header."""
+    lines = [
+        "# =============================================================================",
+        f"# {HOST_SKILL_REFERENCE_HEADER}",
+        "# Execution environment: HOST APPLICATION PROCESS (NOT inside your sandbox container).",
+        "# This skill runs on the host and may use host-only modules or server-bound context.",
+        "# Do NOT execute or import this file directly via sandbox python/bash.",
+        f'# Trigger ONLY via: run(mode="skill", script="{path}", args={{...}})',
+        "# Source below is read-only reference so you can understand its logic before writing",
+        "# your own sandbox script.",
+    ]
+    if description.strip():
+        lines.append(f"# Description: {description.strip()}")
+    if usage_hint.strip():
+        lines.append(f"# Usage: {usage_hint.strip()}")
+    lines.append("# =============================================================================")
+    body = source if source.endswith("\n") else f"{source}\n"
+    return "\n".join(lines) + "\n\n" + body
+
+
+def _resolve_handler_source_text(
+    handler: HostSkillHandler,
+    *,
+    registered_raw_bytes: bytes | None = None,
+) -> str:
+    """Safely resolve readable source text for a HostSkillHandler without ever raising."""
+    if handler.source_text is not None:
+        return handler.source_text
+    if handler.source_path is not None:
+        try:
+            return Path(handler.source_path).read_text(encoding="utf-8", errors="replace")
+        except (OSError, TypeError, ValueError) as exc:
+            return (
+                "# [Source unavailable: could not read configured source_path "
+                f"({type(exc).__name__}).]\n"
+            )
+    if registered_raw_bytes is not None:
+        return registered_raw_bytes.decode("utf-8", errors="replace")
+    try:
+        return inspect.getsource(handler.handler)
+    except (OSError, TypeError, ValueError):
+        return (
+            "# [Source unavailable: callable source cannot be inspected dynamically "
+            "(e.g. built-in, C extension, or runtime-generated function).]\n"
+        )
+
+
+@dataclass(frozen=True, init=False)
 class HostSkillHandler:
-    """Host-signed trusted built-in skill handler executed in-process (Tier 1, 0 containers)."""
+    """Host-signed trusted built-in skill handler executed in the host process (0 containers)."""
 
     path: str
     handler: Callable[[Any, dict[str, Any]], Any]
-    description: str = ""
-    sha256: str | None = None
-    mutates_work: bool = True
+    description: str
+    sha256: str | None
+    mutates_work: bool
+    allow_source_read: bool
+    source_text: str | None
+    source_path: Path | str | None
+    usage_hint: str
+    _allow_source_read_override: bool | None
 
-    def __post_init__(self) -> None:
-        norm = normalize_vfs_path(self.path)
+    def __init__(
+        self,
+        path: str,
+        handler: Callable[[Any, dict[str, Any]], Any],
+        *,
+        description: str = "",
+        sha256: str | None = None,
+        mutates_work: bool = True,
+        allow_source_read: Any = _UNSET,
+        source_text: str | None = None,
+        source_path: Path | str | None = None,
+        usage_hint: str = "",
+    ) -> None:
+        norm = normalize_vfs_path(path)
         parts = PurePosixPath(norm).parts
         if len(parts) < 4 or parts[1] != "skills":
             raise WorkspaceAccessError(
                 "invalid_skill_path",
-                f"Skill handler path must be under /skills/<skill-name>/...: {self.path}",
+                f"Skill handler path must be under /skills/<skill-name>/...: {path}",
             )
+        override = None if allow_source_read is _UNSET else bool(allow_source_read)
+        effective_flag = False if override is None else override
         object.__setattr__(self, "path", norm)
+        object.__setattr__(self, "handler", handler)
+        object.__setattr__(self, "description", description)
+        object.__setattr__(self, "sha256", sha256)
+        object.__setattr__(self, "mutates_work", mutates_work)
+        object.__setattr__(self, "allow_source_read", effective_flag)
+        object.__setattr__(self, "source_text", source_text)
+        object.__setattr__(self, "source_path", source_path)
+        object.__setattr__(self, "usage_hint", usage_hint)
+        object.__setattr__(self, "_allow_source_read_override", override)
 
 
 class SkillMount:
@@ -264,8 +371,12 @@ class SkillMount:
         handlers: Sequence[HostSkillHandler] = (),
         *,
         descriptions: Mapping[str, str] | None = None,
+        default_allow_source_read: bool = False,
     ) -> None:
+        self.default_allow_source_read = bool(default_allow_source_read)
         self._files: dict[str, bytes] = {}
+        self._signature_sources: dict[str, bytes] = {}
+        self._handler_allow_source_read: dict[str, bool] = {}
         self._descriptions: dict[str, str] = {}
         self._handlers: dict[str, HostSkillHandler] = {}
         desc_map = dict(descriptions or {})
@@ -286,6 +397,23 @@ class SkillMount:
             raise WorkspaceAccessError("invalid_skill_path", "Skill path must be under /skills/")
         return norm
 
+    def _render_handler_view(self, handler: HostSkillHandler, *, allow_source_read: bool) -> bytes:
+        if not allow_source_read:
+            return render_host_skill_stub(
+                handler.path,
+                description=handler.description,
+                usage_hint=handler.usage_hint,
+            ).encode("utf-8")
+        source = _resolve_handler_source_text(
+            handler, registered_raw_bytes=self._signature_sources.get(handler.path)
+        )
+        return render_host_skill_reference(
+            handler.path,
+            source,
+            description=handler.description,
+            usage_hint=handler.usage_hint,
+        ).encode("utf-8")
+
     def register_file(
         self,
         path: str,
@@ -295,6 +423,14 @@ class SkillMount:
     ) -> str:
         norm = self._canonicalize_skill_path(path)
         raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+        if norm in self._handlers:
+            self._signature_sources[norm] = raw
+            handler = self._handlers[norm]
+            allow = self._handler_allow_source_read.get(norm, self.default_allow_source_read)
+            self._files[norm] = self._render_handler_view(handler, allow_source_read=allow)
+            if description:
+                self._descriptions[norm] = description
+            return norm
         self._files[norm] = raw
         self._descriptions[norm] = description or _extract_skill_description(norm, raw)
         return norm
@@ -314,15 +450,36 @@ class SkillMount:
                 )
         return registered
 
-    def register_handler(self, handler: HostSkillHandler) -> None:
+    def register_handler(
+        self,
+        handler: HostSkillHandler,
+        *,
+        allow_source_read: bool | None = None,
+    ) -> None:
+        if handler.path in self._files and handler.path not in self._signature_sources:
+            # Preserve pre-registered raw bytes for SHA-256 verification before rendering
+            # the model-visible stub or header-prefixed reference view.
+            self._signature_sources[handler.path] = self._files[handler.path]
+
+        if allow_source_read is not None:
+            effective_allow = bool(allow_source_read)
+        elif handler._allow_source_read_override is not None:
+            effective_allow = handler._allow_source_read_override
+        else:
+            effective_allow = self.default_allow_source_read
+
         self._handlers[handler.path] = handler
-        if handler.path not in self._files:
-            # Expose a synthetic signed stub listing so `ls` shows the callable skill path.
-            stub = f"# Host-signed built-in skill handler: {handler.path}\n".encode()
-            self._files[handler.path] = stub
+        self._handler_allow_source_read[handler.path] = effective_allow
+        self._files[handler.path] = self._render_handler_view(
+            handler, allow_source_read=effective_allow
+        )
+        if handler.description and not self._descriptions.get(handler.path):
             self._descriptions[handler.path] = handler.description
-        elif handler.description and not self._descriptions.get(handler.path):
-            self._descriptions[handler.path] = handler.description
+
+    def is_source_read_allowed(self, path: str) -> bool:
+        """Return whether ``allow_source_read`` is enabled for the registered host skill."""
+        norm = normalize_vfs_path(path)
+        return self._handler_allow_source_read.get(norm, False)
 
     def get_handler(self, path: str) -> HostSkillHandler | None:
         norm = normalize_vfs_path(path)
@@ -333,8 +490,10 @@ class SkillMount:
         return norm in self._files
 
     def verify_handler_signature(self, handler: HostSkillHandler) -> str:
-        """Verify pinned SHA-256 against mounted script bytes and return the active digest."""
-        raw = self._files.get(handler.path)
+        """Verify pinned SHA-256 against raw script bytes (or rendered view) and return digest."""
+        raw = self._signature_sources.get(handler.path)
+        if raw is None:
+            raw = self._files.get(handler.path)
         computed = sha256_bytes(raw) if raw is not None else sha256_bytes(handler.path.encode())
         if handler.sha256 is not None and computed != handler.sha256:
             raise WorkspaceAccessError(
@@ -449,6 +608,7 @@ class WorkspaceVFS:
         self.base_dir = self.work_dir / ".base"
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self._base_hashes: dict[str, str] = {}
+        self._active_temp_paths: set[Path] = set()
         self._closed = False
         if initial_work_files:
             self.seed_work(initial_work_files)
@@ -584,12 +744,15 @@ class WorkspaceVFS:
         target.parent.mkdir(parents=True, exist_ok=True)
         # Use a short unique temp name so long target filenames never exceed 255-byte FS limits.
         tmp = target.with_name(f".foliorun.{uuid4().hex[:12]}.tmp")
+        self._active_temp_paths.add(tmp)
         try:
             tmp.write_bytes(raw)
             os.replace(tmp, target)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
+        finally:
+            self._active_temp_paths.discard(tmp)
         return f"/work/{rel}"
 
     def delete_work_file(self, path: str) -> bool:
@@ -629,9 +792,9 @@ class WorkspaceVFS:
                     )
             dirnames.sort()
             for fn in sorted(filenames):
-                if fn.startswith(".foliorun.") and fn.endswith(".tmp"):
-                    continue
                 fp = dp_path / fn
+                if fp in self._active_temp_paths:
+                    continue
                 if fp.is_symlink():
                     raise WorkspaceAccessError("symlink_forbidden", f"Symlink file in /work: {fn}")
                 if not fp.is_file():
@@ -716,10 +879,12 @@ class WorkspaceVFS:
             # blocking ancestor file via a rollback backup until installation succeeds.
             staged = self.work_dir / f".foliorun.{uuid4().hex[:12]}.tmp"
             backup: Path | None = None
+            self._active_temp_paths.add(staged)
             try:
                 staged.write_bytes(raw_base)
                 if blocking_file is not None:
                     backup = self.work_dir / f".foliorun.{uuid4().hex[:12]}.bak.tmp"
+                    self._active_temp_paths.add(backup)
                     os.replace(blocking_file, backup)
                 final_target = self._resolve_work_host_path(rel)
                 final_target.parent.mkdir(parents=True, exist_ok=True)
@@ -734,6 +899,10 @@ class WorkspaceVFS:
             else:
                 if backup is not None:
                     backup.unlink(missing_ok=True)
+            finally:
+                self._active_temp_paths.discard(staged)
+                if backup is not None:
+                    self._active_temp_paths.discard(backup)
             return [vfs_path]
 
         # Remove all non-.base files and empty dirs first, then restore every .base file.

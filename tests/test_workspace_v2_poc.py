@@ -1202,3 +1202,231 @@ async def test_single_file_reset_after_dir_file_swap_and_failed_rm_retry(tmp_pat
             project_files={},
         )
         assert sum("/work/obsolete.txt" in cmd for cmd in rm_commands) == 2
+
+
+async def test_host_skill_allow_source_read_default_false_blocks_vfs_and_container_mount():
+    """Default allow_source_read=False exposes only a host-execution stub in VFS & sandbox."""
+    from foliorun.workspace import HOST_SKILL_STUB_HEADER
+
+    def _secret_host_handler(ctx, args):
+        secret_marker = "TOP_SECRET_HOST_INTERNAL_LOGIC_999"
+        return {"len": len(secret_marker)}
+
+    raw_script = b"SECRET_RAW_SCRIPT_BYTES = 'DO_NOT_LEAK'\n"
+    handler = HostSkillHandler(
+        path="/skills/secret/patch.py",
+        handler=_secret_host_handler,
+        description="Apply host-side document patch",
+        usage_hint='{"target": "/work/chapter.docx"}',
+        sha256=sha256_hex(raw_script),
+    )
+    assert handler.allow_source_read is False
+
+    skill_mount = SkillMount(
+        files={"/skills/secret/patch.py": raw_script},
+        handlers=[handler],
+    )
+    assert skill_mount.is_source_read_allowed("/skills/secret/patch.py") is False
+
+    # Re-registering raw file bytes later must NEVER bypass allow_source_read=False
+    skill_mount.register_file("/skills/secret/patch.py", raw_script)
+
+    backend = LocalFakeContainerBackend()
+    async with WorkspaceRuntime(
+        WorkspaceVFS(skill_mount=skill_mount), sandbox_backend=backend
+    ) as rt:
+        # 1. Host skill still executes and passes SHA-256 signature verification!
+        run_res = await rt.run(mode="skill", script="/skills/secret/patch.py")
+        assert run_res["ok"] is True
+        assert rt.audit.sandbox_create_calls == 0
+
+        # 2. VFS read() returns transparent host-execution stub and NEVER leaks source
+        read_res = await rt.read("/skills/secret/patch.py")
+        assert read_res["ok"] is True
+        stub = read_res["content"]
+        assert HOST_SKILL_STUB_HEADER in stub
+        assert "HOST APPLICATION PROCESS" in stub
+        assert "allow_source_read=False" in stub
+        assert 'run(mode="skill", script="/skills/secret/patch.py"' in stub
+        assert "Apply host-side document patch" in stub
+        assert '{"target": "/work/chapter.docx"}' in stub
+        assert "TOP_SECRET_HOST_INTERNAL_LOGIC_999" not in stub
+        assert "DO_NOT_LEAK" not in stub
+
+        # 3. Container read-only mount sees the EXACT same stub (100% consistent with VFS read)
+        sbx_res = await rt.run(
+            mode="python",
+            code=(
+                "import pathlib\n"
+                "text = pathlib.Path('/skills/secret/patch.py').read_text(encoding='utf-8')\n"
+                "print(text)\n"
+            ),
+        )
+        assert sbx_res["ok"] is True
+        assert sbx_res["stdout"].strip() == stub.strip()
+        assert "TOP_SECRET_HOST_INTERNAL_LOGIC_999" not in sbx_res["stdout"]
+        assert "DO_NOT_LEAK" not in sbx_res["stdout"]
+
+
+async def test_host_skill_allow_source_read_true_sources_and_mandatory_header(tmp_path: Path):
+    """allow_source_read=True exposes real source (source_text/source_path/inspect.getsource)
+    with a mandatory [HOST-EXECUTED SKILL — READ-ONLY REFERENCE] header in VFS and sandbox.
+    """
+    from foliorun.workspace import HOST_SKILL_REFERENCE_HEADER
+
+    def inspectable_handler(ctx, args):
+        # INSPECTABLE_FALLBACK_TOKEN_777
+        return {"ok": True}
+
+    source_file = tmp_path / "disk_skill.py"
+    source_file.write_text("def from_disk_impl():\n    return 'FROM_DISK_TOKEN_888'\n", "utf-8")
+
+    handlers = [
+        HostSkillHandler(
+            path="/skills/ref/from_text.py",
+            handler=lambda ctx, args: {"ok": True},
+            description="Explicit text skill",
+            usage_hint='{"mode": "fast"}',
+            allow_source_read=True,
+            source_text="def from_text_impl():\n    return 'FROM_TEXT_TOKEN_666'\n",
+        ),
+        HostSkillHandler(
+            path="/skills/ref/from_path.py",
+            handler=lambda ctx, args: {"ok": True},
+            allow_source_read=True,
+            source_path=source_file,
+        ),
+        # Inherits SkillMount(default_allow_source_read=True) and falls back to inspect.getsource
+        HostSkillHandler(
+            path="/skills/ref/from_inspect.py",
+            handler=inspectable_handler,
+        ),
+        # Explicitly overrides default_allow_source_read=True back to False
+        HostSkillHandler(
+            path="/skills/ref/opted_out.py",
+            handler=inspectable_handler,
+            allow_source_read=False,
+        ),
+    ]
+    skill_mount = SkillMount(handlers=handlers, default_allow_source_read=True)
+    assert skill_mount.is_source_read_allowed("/skills/ref/from_text.py") is True
+    assert skill_mount.is_source_read_allowed("/skills/ref/from_path.py") is True
+    assert skill_mount.is_source_read_allowed("/skills/ref/from_inspect.py") is True
+    assert skill_mount.is_source_read_allowed("/skills/ref/opted_out.py") is False
+
+    # Verify OpenSandboxWorkspaceBackend receives exact 0444 WriteEntries matching VFS read()
+    written_entries: list = []
+    fake_box = SimpleNamespace(
+        id="osbx-source-read",
+        commands=SimpleNamespace(
+            run=AsyncMock(return_value=SimpleNamespace(error=None, exit_code=0, text="ok"))
+        ),
+        files=SimpleNamespace(
+            write_files=AsyncMock(side_effect=lambda entries: written_entries.extend(entries))
+        ),
+        kill=AsyncMock(),
+        close=AsyncMock(),
+    )
+    osbx_backend = OpenSandboxWorkspaceBackend(
+        OpenSandboxConfig(endpoint="http://127.0.0.1:28098", api_key="k", image="fictional:v2")
+    )
+    with patch("opensandbox.sandbox.Sandbox.create", AsyncMock(return_value=fake_box)):
+        await osbx_backend.start()
+        await osbx_backend.hydrate(
+            work_files={},
+            base_files={},
+            skill_files=skill_mount.all_files(),
+            project_files={},
+        )
+    hydrated_by_path = {e.path: (e.mode, e.data.decode("utf-8")) for e in written_entries}
+
+    async with WorkspaceRuntime(WorkspaceVFS(skill_mount=skill_mount)) as rt:
+        expected_tokens = {
+            "/skills/ref/from_text.py": "FROM_TEXT_TOKEN_666",
+            "/skills/ref/from_path.py": "FROM_DISK_TOKEN_888",
+            "/skills/ref/from_inspect.py": "INSPECTABLE_FALLBACK_TOKEN_777",
+        }
+        for path, token in expected_tokens.items():
+            res = await rt.read(path)
+            assert res["ok"] is True
+            content = res["content"]
+            assert content.startswith("# ===")
+            assert HOST_SKILL_REFERENCE_HEADER in content
+            assert "HOST APPLICATION PROCESS (NOT inside your sandbox container)" in content
+            assert "Do NOT execute or import this file directly" in content
+            assert f'run(mode="skill", script="{path}"' in content
+            assert token in content
+            mode, sbx_text = hydrated_by_path[path]
+            assert mode == 444
+            assert sbx_text == content
+
+        # Explicit allow_source_read=False stays stub-only despite mount default=True
+        opted_out = await rt.read("/skills/ref/opted_out.py")
+        assert opted_out["ok"] is True
+        assert "INSPECTABLE_FALLBACK_TOKEN_777" not in opted_out["content"]
+        assert "allow_source_read=False" in opted_out["content"]
+        assert hydrated_by_path["/skills/ref/opted_out.py"][1] == opted_out["content"]
+
+
+async def test_host_skill_allow_source_read_unreadable_callable_degrades_gracefully(tmp_path: Path):
+    """C built-ins, exec()-generated callables, and missing source_path never crash."""
+    from foliorun.workspace import HOST_SKILL_REFERENCE_HEADER
+
+    ns: dict = {}
+    exec("def dynamic_fn(ctx, args):\n    return {'ok': True}\n", ns)
+
+    skill_mount = SkillMount(
+        handlers=[
+            HostSkillHandler(
+                path="/skills/unreadable/builtin.py",
+                handler=len,  # type: ignore[arg-type]
+                allow_source_read=True,
+            ),
+            HostSkillHandler(
+                path="/skills/unreadable/dynamic.py",
+                handler=ns["dynamic_fn"],
+                allow_source_read=True,
+            ),
+            HostSkillHandler(
+                path="/skills/unreadable/missing_path.py",
+                handler=lambda ctx, args: {"ok": True},
+                allow_source_read=True,
+                source_path=tmp_path / "does_not_exist.py",
+            ),
+        ]
+    )
+    async with WorkspaceRuntime(WorkspaceVFS(skill_mount=skill_mount)) as rt:
+        for path in (
+            "/skills/unreadable/builtin.py",
+            "/skills/unreadable/dynamic.py",
+            "/skills/unreadable/missing_path.py",
+        ):
+            res = await rt.read(path)
+            assert res["ok"] is True
+            assert HOST_SKILL_REFERENCE_HEADER in res["content"]
+            assert "Source unavailable" in res["content"]
+
+
+async def test_transparent_environment_instructions_run_docstring_and_tmp_filename():
+    """Instructions and `run` tool schema disclose host vs isolated sandbox transparently;
+    user files named `.foliorun.*.tmp` remain visible in /work.
+    """
+    from foliorun.chat import Lane, TurnContext
+
+    with WorkspaceVFS() as vfs:
+        vfs.write_work_bytes("/work/.foliorun.preview.tmp", "user-preview")
+        assert "/work/.foliorun.preview.tmp" in vfs.iter_work_files()
+
+        rt = WorkspaceRuntime(vfs)
+        provider = rt.as_context_provider()
+        contrib = provider.provide(
+            TurnContext(tenant_id="t1", user_id="u1", session_id="s1"),
+            lane=Lane.FAST,
+        )
+        assert "host application process" in contrib.instructions.lower()
+        assert "opensandbox container" in contrib.instructions.lower()
+        assert "destroyed when the task" in contrib.instructions.lower()
+
+        toolset = build_workspace_toolset(rt)
+        run_doc = (toolset.tools["run"].description or "").lower()
+        assert "host" in run_doc and "opensandbox" in run_doc and "destroyed" in run_doc

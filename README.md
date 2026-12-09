@@ -417,10 +417,16 @@ API while adding two business-agnostic subpackages:
   `run`) via `WorkspaceRuntime` and `build_workspace_toolset`:
   - Smart multi-term/regex `search` with body-over-TOC ranking, exact
     `total_matches`/`next_offset` pagination, and strict `<= 3000`-char output caps.
-  - Tier-1 host-signed `/skills/...` execution (`mode="skill"`, zero containers)
-    with seamless Tier-2 lazy OpenSandbox hydration (`mode="python" | "bash"`,
-    one reused container per task, `NetworkPolicy(default_action="deny")`,
-    `--cap-drop=ALL` compatibility, safe sync-back, and shielded `finally` kill).
+  - Tier-1 host-signed `/skills/...` execution (`mode="skill"`, zero containers,
+    executed in the host application process) with explicit `allow_source_read`
+    policy (`False` by default, exposing only a host-execution stub; when
+    `True`, exposes read-only reference source prefixed with a mandatory
+    `[HOST-EXECUTED SKILL — READ-ONLY REFERENCE]` environment header, kept
+    100% consistent between VFS `read()` and container `mode=444` mounts).
+  - Seamless Tier-2 lazy OpenSandbox hydration (`mode="python" | "bash"`,
+    one reused egress-denied container per task, `NetworkPolicy(default_action="deny")`,
+    `--cap-drop=ALL` compatibility, safe sync-back, and shielded `finally` kill),
+    with transparent execution-environment instructions and `run` tool guidance.
   - Unified Layer-3 deterministic `GateHook` validation (with optional
     `converge_on_gate_pass=True`), atomic `CommitHook`, full `WorkspaceAudit`
     metrics, relaxed safety fuses (`request_limit=60`, `tool_calls_limit=120`),

@@ -25,6 +25,8 @@ from .search import (
     vfs_search,
 )
 from .vfs import (
+    HOST_SKILL_REFERENCE_HEADER,
+    HOST_SKILL_STUB_HEADER,
     PARTITION_ROOTS,
     WORK_BASE_ROOT,
     DirectoryReadOnlyMount,
@@ -38,6 +40,8 @@ from .vfs import (
     WorkspaceVFS,
     is_work_base_path,
     normalize_vfs_path,
+    render_host_skill_reference,
+    render_host_skill_stub,
     sha256_bytes,
 )
 
@@ -48,6 +52,8 @@ __all__ = [
     "DirectoryReadOnlyMount",
     "GateHook",
     "GateResult",
+    "HOST_SKILL_REFERENCE_HEADER",
+    "HOST_SKILL_STUB_HEADER",
     "HostSkillHandler",
     "MemoryProjectMount",
     "MountEntry",
@@ -73,6 +79,8 @@ __all__ = [
     "is_toc_like_line",
     "is_work_base_path",
     "normalize_vfs_path",
+    "render_host_skill_reference",
+    "render_host_skill_stub",
     "sha256_bytes",
     "vfs_ls",
     "vfs_read",
